@@ -21,6 +21,9 @@ __all__ = [
     "MultiClassMetrics",
     "ScoreScale",
     "auc_significance",
+    "build_scorecard",
+    "scorecard_factor",
+    "scorecard_total",
     "calc_auc",
     "calc_auc_ovr",
     "calc_gini",
@@ -470,6 +473,251 @@ class ScoreScale:
         # ★ 方向永远沿用回落标尺（数据驱动，不让用户拍板）
         kwargs["direction"] = base.direction
         return cls(**kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# 评分卡（标准评分卡口径）—— v3 新增
+# --------------------------------------------------------------------------- #
+def scorecard_factor(base_point: float = 600.0, pdo: float = 40.0, base_odds: float = 1.0) -> float:
+    """评分卡口径的因子 ``factor = pdo / ln(2)``。
+
+    ★ 复用 :class:`ScoreScale` 的参数校验
+    -----------------------------------
+    因子本身只依赖 ``pdo``，但它与 :class:`ScoreScale` 的 ``B`` 是
+    **同一个数** —— 若两处各算一遍，``pdo`` 校验口径一旦分叉，
+    「评分卡因子」与「概率标尺系数」就会出现两个值且都不报错。
+    ⇒ 这里构造一个 ``ScoreScale`` 并返回其 ``b``，校验收口在标尺处。
+    """
+    return ScoreScale(base_point=base_point, pdo=pdo, base_odds=base_odds).b
+
+
+def build_scorecard(
+    feature_woe_tables: Mapping[str, Mapping],
+    feature_weights: Mapping[str, float],
+    *,
+    base_point: float = 600.0,
+    pdo: float = 40.0,
+    base_odds: float = 1.0,
+    offset: float = 0.0,
+    score_min: float = 0.0,
+    score_max: float | None = None,
+) -> dict:
+    """由 WOE 分箱表 + LR 系数构造**标准评分卡**。
+
+    公式（标准评分卡口径）
+    --------------------
+    ``factor = pdo / ln(2)``（与 :class:`ScoreScale` 的 ``B`` 同一口径）。
+
+    ``offset_total = base_point - factor * ln(base_odds) + offset``
+
+    对每个特征 ``f`` 的每个箱 ``i``::
+
+        points_i = -factor * (woe_i * beta_f)
+
+    截距贡献（把模型的 log-odds 截距折进分值）::
+
+        intercept_points = -factor * (beta_0) / K        （K = 特征数）
+
+    总分::
+
+        score = offset_total + intercept_points + Σ points_i
+
+    各参数含义
+    ----------
+    feature_woe_tables
+        两种形态均接受（调用方按 ``core/encode.py`` 的实际落盘形态传入）：
+
+        * **mapping 形态**（``CategoryWoeTable.to_dict()`` 与模型包
+          ``encode_meta.woe_tables`` 的真实形态）：:
+          ``{"特征名": {"mapping": {"取值": WOE, ...}, "unknown": WOE 或 None}}``
+          —— 缺失档在 ``mapping["__MISSING__"]``，训练期未见取值的 WOE 取
+          ``unknown`` 字段（缺字段按 0）。
+        * **bins 形态**（``{"bins": [{"bin": 箱标签, "woe": float}], "missing_bin": {...}}``）——
+          供手工构造表使用；``missing_bin`` 为 None 时缺失档按 0 计。
+    feature_weights
+        ``{"特征名": lr_coefficient}``，LR 系数。
+    base_point
+        基准分（默认 600）。
+    pdo
+        PDO —— 分数每增加 ``pdo`` 分赔率翻一倍（默认 40）。
+    base_odds
+        基准分处的赔率（默认 1，即好坏各半）。
+    offset
+        额外偏移分（默认 0），叠加到 ``offset_total`` 上，
+        用于把总分平移到业务想要的区间。
+    score_min / score_max
+        总分裁剪区间；``score_max=None`` 表示不设上限。
+
+    Returns
+    -------
+    dict
+        ``{"factor", "offset_total", "intercept_points", "points_table",
+        "missing_points_table", "score_range"}``。
+        ``points_table`` 每行 ``{"feature", "bin", "woe", "weight", "points"}``；
+        ``missing_points_table`` 只含各特征的缺失档行（``bin="__MISSING__"``）。
+
+    Raises
+    ------
+    ValueError
+        两参特征集合不一致（缺特征 / 多特征，消息列明差异）。
+    DataError
+        ``pdo`` / ``base_odds`` / 区间非法（复用 :class:`ScoreScale` 校验）。
+
+    Notes
+    -----
+    ★ WOE 为 ±inf 的箱按 **0** 计并记入 ``notes``
+    ------------------------------------------------
+    与 ``core/binning.py`` 的截断语义一致（``WOE是否截断`` 标记的箱，
+    其 ``WOE`` 已被 ``nan_to_num`` 置 0）。这里对入参同样处理：
+    传入的表若仍带 ±inf（上游未截断），按 0 计并显式记录，
+    不让 ±inf 混进分值表 —— 否则单箱 points 变成 ±inf，
+    总分直接不可解释。
+    """
+    if not feature_woe_tables:
+        raise ValueError("feature_woe_tables 为空，无法构建评分卡")
+    if not feature_weights:
+        raise ValueError("feature_weights 为空，无法构建评分卡")
+
+    table_keys = set(feature_woe_tables)
+    weight_keys = set(feature_weights)
+    missing = sorted(table_keys - weight_keys)
+    extra = sorted(weight_keys - table_keys)
+    if missing or extra:
+        raise ValueError(
+            "评分卡两参特征集合不一致："
+            f"WOE 表有而权重缺 {missing}；权重有而 WOE 表缺 {extra}。"
+            "请核对特征清单后重试。"
+        )
+
+    factor = scorecard_factor(base_point=base_point, pdo=pdo, base_odds=base_odds)
+    # offset_total 含 offset：呈现层平移直接叠加进基准分
+    offset_total = base_point - factor * np.log(base_odds) + offset
+
+    # 截距贡献：beta_0 不来自 feature_weights（那是特征系数），
+    # 调用方拿到本函数后再自行叠加 —— 默认按 0 计。
+    n_features = len(table_keys)
+    intercept_points = -factor * 0.0 / max(n_features, 1)
+
+    points_table: list[dict] = []
+    missing_points_table: list[dict] = []
+    notes: list[str] = []
+    truncated: list[str] = []
+
+    for feature in sorted(table_keys):
+        table = feature_woe_tables[feature]
+        weight = float(feature_weights[feature])
+        mapping = table.get("mapping")
+        if isinstance(mapping, Mapping):
+            # mapping 形态（encode_meta 的真实落盘形态）：取值 → WOE
+            unknown_woe = float(table.get("unknown") or 0.0)
+            for value, woe in sorted(mapping.items()):
+                if not np.isfinite(woe):
+                    notes.append(
+                        f"特征 {feature} 取值 {value!r} 的 WOE 为 ±inf，按 0 计"
+                        "（与 binning 的截断语义一致）"
+                    )
+                    truncated.append(f"{feature}/{value}")
+                    woe = 0.0
+                points_table.append(
+                    {
+                        "feature": feature,
+                        "bin": str(value),
+                        "woe": round_finite(woe, 6),
+                        "weight": weight,
+                        "points": round_finite(-factor * (woe * weight), 4),
+                    }
+                )
+            # 训练期未见取值：统一给 unknown 档分值（缺失档若在 mapping 里
+            # 已单独成档则不重复计）
+            if "__MISSING__" not in mapping:
+                missing_points_table.append(
+                    {
+                        "feature": feature,
+                        "bin": "__MISSING__",
+                        "woe": round_finite(unknown_woe, 6),
+                        "weight": weight,
+                        "points": round_finite(-factor * (unknown_woe * weight), 4),
+                    }
+                )
+            continue
+        # bins 形态（手工构造表）
+        bins = table.get("bins") or []
+        for row in bins:
+            bin_label = row.get("bin")
+            woe = float(row.get("woe", 0.0) or 0.0)
+            if not np.isfinite(woe):
+                notes.append(
+                    f"特征 {feature} 箱 {bin_label!r} 的 WOE 为 ±inf，按 0 计"
+                    "（与 binning 的截断语义一致）"
+                )
+                truncated.append(f"{feature}/{bin_label}")
+                woe = 0.0
+            points = -factor * (woe * weight)
+            points_table.append(
+                {
+                    "feature": feature,
+                    "bin": bin_label,
+                    "woe": round_finite(woe, 6),
+                    "weight": weight,
+                    "points": round_finite(points, 4),
+                }
+            )
+        missing_bin = table.get("missing_bin")
+        if isinstance(missing_bin, Mapping):
+            woe = float(missing_bin.get("woe", 0.0) or 0.0)
+            if not np.isfinite(woe):
+                notes.append(
+                    f"特征 {feature} 缺失档的 WOE 为 ±inf，按 0 计"
+                    "（与 binning 的截断语义一致）"
+                )
+                truncated.append(f"{feature}/__MISSING__")
+                woe = 0.0
+            missing_points_table.append(
+                {
+                    "feature": feature,
+                    "bin": "__MISSING__",
+                    "woe": round_finite(woe, 6),
+                    "weight": weight,
+                    "points": round_finite(-factor * (woe * weight), 4),
+                }
+            )
+
+    # 总分裁剪区间：min 固定；max=None ⇒ 不设上限（只给下界）
+    if score_max is None:
+        score_range: list[float] | None = [float(score_min), None]
+    else:
+        if score_min >= score_max:
+            raise DataError(
+                f"score_min({score_min}) 必须小于 score_max({score_max})"
+            )
+        score_range = [float(score_min), float(score_max)]
+
+    return {
+        "factor": round_finite(factor, 6),
+        "offset_total": round_finite(offset_total, 4),
+        "intercept_points": round_finite(intercept_points, 4),
+        "points_table": points_table,
+        "missing_points_table": missing_points_table,
+        "score_range": score_range,
+        "notes": notes,
+        "truncated_bins": truncated,
+    }
+
+
+def scorecard_total(points_rows: Sequence[Mapping], *, offset_total: float, intercept_points: float) -> float:
+    """把一批 ``{"points": float}`` 行加总成总分。
+
+    供一致性校验用：``scorecard_total(build_scorecard(...)["points_table"],
+    offset_total=..., intercept_points=...)`` 应等于
+    ``offset_total + intercept_points + Σ points``。
+
+    纯加总，不做裁剪 —— 裁剪是呈现层职责（``score_range``），
+    校验要的是「公式本身对不对」，不该被区间截断污染。
+    """
+    total = float(offset_total) + float(intercept_points)
+    for row in points_rows:
+        total += float(row.get("points", 0.0) or 0.0)
+    return round_finite(total, 4)
 
 
 # =========================================================================== #

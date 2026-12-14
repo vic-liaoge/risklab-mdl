@@ -195,6 +195,20 @@ class ModelPackage:
       口径下训出来的」，供报告与排障核对。
     """
 
+    class_weight: Mapping[str, Any] = field(default_factory=dict)
+    """类别不平衡权重的实际注入记录（键 = 底层模型参数名，值 = 注入的取值）。
+
+    ★ 为什么单独存一份而不是只埋在 ``params`` 里
+    ------------------------------------------
+    ``class_weight`` / ``scale_pos_weight`` 进了 ``params`` 之后，
+    「谁注入的、为什么注入」就没了 —— 报告只能看到一个 ``scale_pos_weight`` 键，
+    分不清是调用方显式给的、还是 ``scale_pos_weight`` 入参兜底注入的。
+    这一字段只记录**兜底注入**的事实：空 dict = 未注入（或显式给过同名键，不覆盖）。
+
+    序列化兼容：字段带默认值，1.0/2.0 旧包加载时由 ``_backfill_legacy_fields``
+    回填为空 dict，无需改 schema 版本。
+    """
+
     training: Mapping[str, Any] = field(default_factory=dict)
     """训练期诊断信息（样本量、耗时等），仅供报表。"""
 

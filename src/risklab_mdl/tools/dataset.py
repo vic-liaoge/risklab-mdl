@@ -421,7 +421,7 @@ def dataset_profile(
 
         report = build_report_html(
             title=f"样本画像：{layout.stem}",
-            subtitle=f"risklab-mdl-v2 v{__version__}",
+            subtitle=f"risklab-mdl-v3 v{__version__}",
             out_path=analysis_dir / "index.html",
             sections=sections,
             charts_rel="charts",

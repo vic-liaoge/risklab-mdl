@@ -324,6 +324,47 @@ def resolve_features(
     return numeric, "数据中的全部数值列", warnings, non_numeric
 
 
+def _normalize_legacy_spec(spec: Mapping[str, Any]) -> Dict[str, Any]:
+    """把旧 3 段划分规格补成 4 段（oot 比例为 0）。
+
+    ★ 为什么在模型层补
+    ------------------
+    core/split.py 的 ``SplitSpec.from_config`` 要求 ``ratios`` 为 4 项
+    （train/val/test/oot），对历史 split.json 里的 3 项 ratios 直接报错。
+    旧配置「没有 OOT」是事实而不是错误 ⇒ 在这里补上 ``oot: 0``，
+    让旧 3 段配置照常复算（oot 为空掩码），而不是整体退化为内部划分。
+    """
+    out = dict(spec)
+    ratios = out.get("ratios")
+    if isinstance(ratios, (list, tuple)) and len(ratios) == 3:
+        out["ratios"] = [float(r) for r in ratios] + [0.0]
+    return out
+
+
+def _subset_mask(result, name: str, index: pd.Index) -> pd.Series:
+    """取 ``SplitResult`` 的子集掩码并对齐到当前 frame 索引。
+
+    ★ oot 段的兼容策略
+    ------------------
+    core/split.py 正被改造为 4 段（train/val/test/oot）：改造完成后
+    ``mask("oot")`` 直接可用；改造尚未落地时 ``mask("oot")`` 会抛
+    ``ConfigError``（未知子集）。两种状态都不应让模型层崩掉：
+
+    * core 已改造 ⇒ 取真实 oot 掩码；
+    * core 未改造 ⇒ oot 置为全 False（旧 3 段 split.json 里本来就没有
+      OOT 信息，置空是唯一诚实的表达），由调用方告警说明。
+    """
+    raw = getattr(result, f"{name}_mask", None)
+    if raw is None:
+        try:
+            raw = result.mask(name)
+        except Exception:  # noqa: BLE001 - core 未支持该子集（未知子集 / 字段未构造）
+            raw = None
+    if raw is None:
+        return pd.Series(False, index=index, dtype=bool)
+    return raw.reindex(index).fillna(False).astype(bool)
+
+
 def resolve_masks(
     layout,
     frame: pd.DataFrame,
@@ -333,14 +374,26 @@ def resolve_masks(
     seed: int = 42,
     config: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, pd.Series], Dict[str, Any], List[str]]:
-    """返回 ``(masks, info, warnings)``；``masks`` 含 train/val/test 三个布尔 Series。"""
+    """返回 ``(masks, info, warnings)``；``masks`` 含 train/val/test/oot 四个布尔 Series。
+
+    ★ oot（时间外样本）段的口径
+    --------------------------
+    * ``split/split.json`` 复算成功且 core 已支持 4 段划分 ⇒ oot 取
+      ``result.mask("oot")`` 的真实掩码；
+    * core 尚未支持 oot（旧 3 段接口）⇒ oot 置全 False 并告警
+      「未划分 OOT，时间外评估不可用」——不报错：旧 3 段配置本就没有
+      OOT，置空是诚实表达，缺失不应升级成错误；
+    * 内部 80/20 划分 ⇒ oot 恒为全 False（内部划分不产生时间外段）。
+    """
     cfg = dict(config or {})
     warnings: List[str] = []
     doc = _split_doc(layout)
     if doc and isinstance(doc.get("spec"), Mapping):
         try:
             result = split_frame(
-                frame, SplitSpec.from_config(doc["spec"]), target=target_column
+                frame,
+                SplitSpec.from_config(_normalize_legacy_spec(doc["spec"])),
+                target=target_column,
             )
         except Exception as exc:  # noqa: BLE001 - 复算失败必须可见
             warnings.append(
@@ -348,6 +401,8 @@ def resolve_masks(
                 f"改为模型层内部划分"
             )
         else:
+            # 行数对齐校验：counts 覆盖全部子集（core 改造后含 oot；
+            # 未改造时 oot 置空不参与，行数口径不变）。
             expected = sum(int(v) for v in (result.counts or {}).values())
             if expected != len(frame):
                 warnings.append(
@@ -356,19 +411,26 @@ def resolve_masks(
                 )
             else:
                 masks = {
-                    name: result.mask(name).reindex(frame.index).fillna(False).astype(bool)
-                    for name in ("train", "val", "test")
+                    name: _subset_mask(result, name, frame.index)
+                    for name in ("train", "val", "test", "oot")
                 }
+                counts = {k: int(v) for k, v in (result.counts or {}).items()}
+                counts.setdefault("oot", 0)
                 info = {
                     "source": "split/split.json",
                     "mode": result.spec.mode,
                     "fingerprint": result.fingerprint,
-                    "counts": {k: int(v) for k, v in (result.counts or {}).items()},
+                    "counts": counts,
                     "description": result.description,
+                    "oot_present": bool(masks["oot"].any()),
                 }
                 if not bool(masks["train"].any()):
                     warnings.append("split.json 的 train 子集为空：改为内部划分")
                 else:
+                    # ★ oot 全空**不报错**（旧 3 段配置本就没有 OOT 信息），
+                    #   只补一条说明告警；train/val/test 照常使用。
+                    if not masks["oot"].any():
+                        warnings.append("未划分 OOT，时间外评估不可用")
                     return masks, info, warnings
 
     # ---------- 内部 80/20 分层划分 ----------
@@ -378,12 +440,14 @@ def resolve_masks(
         "未使用 split/split.json ⇒ 模型层内部按 80/20 分层划分"
         f"（seed={seed}）。该划分**不落盘**：跨 run 复现请显式调用 dataset_split"
     )
+    warnings.append("未划分 OOT，时间外评估不可用")
     info = {
         "source": "模型层内部划分（80/20 分层，未落盘）",
         "mode": "internal_stratified",
         "fingerprint": None,
         "counts": {k: int(v.sum()) for k, v in masks.items()},
         "description": "80/20 分层（按标签）",
+        "oot_present": False,
     }
     return masks, info, warnings
 
@@ -405,6 +469,9 @@ def _internal_split(
         "train": pd.Series(train_flags, index=index, dtype=bool),
         "val": pd.Series(~train_flags, index=index, dtype=bool),
         "test": pd.Series(False, index=index, dtype=bool),
+        # 内部 80/20 只切 train/val，不产生时间外段 ⇒ oot 恒为全 False
+        # （「未划分 OOT」的告警由 resolve_masks 统一补上）。
+        "oot": pd.Series(False, index=index, dtype=bool),
     }
     if not masks["train"].any():
         raise DataError("内部划分后 train 子集为空（样本量不足）")

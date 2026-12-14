@@ -66,7 +66,7 @@ class SplitSpecTests(unittest.TestCase):
             {"mode": "random", "train": {"ratio": 0.7, "seed": 1}, "val": 0.2, "test": 0.1}
         )
         for spec in (a, b, c):
-            self.assertEqual(spec.ratios, (0.7, 0.2, 0.1))
+            self.assertEqual(spec.ratios, (0.7, 0.2, 0.1, 0.0))
             self.assertEqual(spec.seed, 1)
 
     def test_from_config_field_block(self) -> None:
@@ -105,7 +105,7 @@ class NoneModeTests(unittest.TestCase):
     def test_subset_frames(self) -> None:
         df = _frame()
         result = split_frame(df, SplitSpec())
-        train, val, test = result.frames(df)
+        train, val, test, oot = result.frames(df)
         self.assertEqual(len(train), len(df))
         self.assertEqual(len(val), 0)
         self.assertEqual(len(test), 0)

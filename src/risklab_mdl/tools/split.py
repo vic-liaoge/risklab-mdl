@@ -66,7 +66,7 @@ def _label_distribution(
     if not target_column or target_column not in frame.columns:
         return None
     out: Dict[str, Any] = {}
-    for name in ("train", "val", "test"):
+    for name in ("train", "val", "test", "oot"):
         mask = masks.get(name)
         if mask is None:
             continue
@@ -210,7 +210,8 @@ def dataset_split(
 
         summary = (
             f"mode={spec.mode}，train {result.counts['train']} / "
-            f"val {result.counts['val']} / test {result.counts['test']} 行，"
+            f"val {result.counts['val']} / test {result.counts['test']}"
+            f" / oot {result.counts['oot']} 行，"
             f"指纹 {result.fingerprint}"
         )
 

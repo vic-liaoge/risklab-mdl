@@ -69,7 +69,7 @@ def test_random_same_seed_same_fingerprint_and_masks(tmp_path: Path) -> None:
     spec = SplitSpec.from_config(config)
     a = split_frame(frame, spec)
     b = split_frame(frame, spec)
-    for subset in ("train", "val", "test"):
+    for subset in ("train", "val", "test", "oot"):
         assert np.array_equal(a.mask(subset).to_numpy(), b.mask(subset).to_numpy()), (
             f"{subset} 掩码两次不一致"
         )
@@ -79,7 +79,9 @@ def test_random_same_seed_same_fingerprint_and_masks(tmp_path: Path) -> None:
     assert doc["schema"] == "risklab-mdl.split/1"
     assert doc["fingerprint"] == first["data"]["fingerprint"]
     assert doc["seed"] == 42
-    assert doc["spec"]["ratios"] == [0.7, 0.2, 0.1]
+    # V3：ratios 扩展为 4 段（train/val/test/oot），旧 3 段 config 自动补 oot=0
+    assert doc["spec"]["ratios"] == [0.7, 0.2, 0.1, 0.0]
+    assert doc["spec"]["oot"] == {"ratio": 0.0}
     assert doc["label_distribution"]["train"]["count"] == counts["train"]
     assert doc["label_distribution"]["train"]["counts"]
 
@@ -117,8 +119,10 @@ def test_stratified_class_shares_within_two_percent(tmp_path: Path) -> None:
     )
     assert payload["status"] == "ok", payload
     distribution = payload["data"]["label_distribution"]
-    for subset in ("train", "val", "test"):
-        assert distribution[subset]["count"] > 0
+    for subset in ("train", "val", "test", "oot"):
+        # oot 为空段（6:2:2 比例）时只查存在，不查占比
+        if distribution[subset]["count"] == 0:
+            continue
         for label, share in distribution[subset]["shares"].items():
             assert abs(share - float(overall[label])) < 0.02, (
                 f"{subset} 的类 {label} 占比 {share} 偏离总体 {overall[label]} 超过 2%"

@@ -90,6 +90,7 @@ __all__ = [
     "SplitSubset",
     "TEST_SPLIT_VALUES",
     "earliest_month_masks",
+    "oot_from_months",
     "resolve_split_subset",
     "split_frame",
 ]
@@ -517,7 +518,20 @@ SPLIT_MODES: tuple[str, ...] = ("none", "random", "stratified", "field")
 
 SplitMode = Literal["none", "random", "stratified", "field"]
 
-_SUBSET_NAMES: tuple[str, str, str] = ("train", "val", "test")
+#: 划分产出的全部子集（**固定顺序**，掩码 / 计数 / 占比 / 指纹都按它遍历）。
+#:
+#: ★★ 2026-12-08 扩展：新增 ``oot``（时间外样本）第四段
+#: ----------------------------------------------------
+#: ``oot`` 与 train/val/test 的**根本区别**：
+#:
+#: * train / val / test 参与**筛选与调参**（它们决定模型长什么样）；
+#: * ``oot`` **只用于时间外评估**，绝不进训练与调参
+#:   ⇒ 它的指标是「用过去训练、在未来样本上打分」的表现，
+#:     是检验「模型是否真的学到规律」而非「是否背下了样本」的关键证据。
+#:
+#: ⇒ 所有依赖本常量的循环 / 校验 / 互斥检查**自动覆盖 4 段**，
+#:   新增子集只需在这里登记，不允许在别处再写一份子集清单。
+_SUBSET_NAMES: tuple[str, str, str, str] = ("train", "val", "test", "oot")
 
 
 def _coerce_ratio(value: Any, label: str) -> float:
@@ -549,7 +563,7 @@ class SplitSpec:
         ``stratified`` —— 按 ``stratify_by``（缺省用目标列）分层抽样；
         ``field`` —— 按字段表达式划分（``expression`` 提供各子集条件）。
     ratios
-        ``(train, val, test)`` 比例，必须合计为 1（允许某段为 0）。
+        ``(train, val, test, oot)`` 比例，必须合计为 1（允许某段为 0）。
     seed
         随机种子；``random`` / ``stratified`` 的结果只由它和行数决定。
     stratify_by
@@ -557,24 +571,31 @@ class SplitSpec:
     column
         字段表达式的参照列名（``field`` 模式；仅用于描述与校验，条件里可跨列）。
     expression
-        ``{"train": "...", "val": "...", "test": "..."}``；用受限解析器求值
+        ``{"train": "...", "val": "...", "test": "...", "oot": "..."}``；用受限解析器求值
         （:mod:`risklab_mdl.core.expr`），**禁止 eval**，非法输入抛 ``ConfigError``。
     time_column
         时间列（可选）。存在时写入描述/落盘，供 PSI 分月使用；本身不参与划分。
+    oot_expression
+        ``field`` 模式下的第四段（oot）表达式；与 ``expression`` 二选一。
+    oot_months
+        ``field`` / ``none`` 模式下的月份列表 —— 数据里时间列取值**完全落在**
+        该列表的行划入 oot 段。与 ``expression`` / ``oot_expression`` 二选一。
 
     ★ 字段表达式的键
-      同时接受 ``expr_train`` / ``expr_val`` / ``expr_test``（tool-contract 的
-      ``field.expr_*`` 形态）与 ``train`` / ``val`` / ``test``，
+      同时接受 ``expr_train`` / ``expr_val`` / ``expr_test`` / ``expr_oot``（tool-contract 的
+      ``field.expr_*`` 形态）与 ``train`` / ``val`` / ``test`` / ``oot``，
       由 :meth:`from_config` 统一收口 —— 只有这一处做形态转换。
     """
 
     mode: SplitMode = "none"
-    ratios: tuple[float, float, float] = (0.7, 0.2, 0.1)
+    ratios: tuple[float, float, float, float] = (0.7, 0.2, 0.1, 0.0)
     seed: int = 42
     stratify_by: Optional[str] = None
     column: Optional[str] = None
     expression: Optional[Mapping[str, str]] = None
     time_column: Optional[str] = None
+    oot_expression: Optional[str] = None
+    oot_months: Optional[list[str]] = None
 
     def __post_init__(self) -> None:
         if self.mode not in SPLIT_MODES:
@@ -582,9 +603,10 @@ class SplitSpec:
                 f"未知划分方式 {self.mode!r}，可选：{list(SPLIT_MODES)}"
             )
         ratios = tuple(float(r) for r in self.ratios)
-        if len(ratios) != 3:
+        if len(ratios) != len(_SUBSET_NAMES):
             raise ConfigError(
-                f"ratios 必须是 (train, val, test) 三项，当前 {len(ratios)} 项"
+                f"ratios 必须是 {len(_SUBSET_NAMES)} 项（{', '.join(_SUBSET_NAMES)}），"
+                f"当前 {len(ratios)} 项"
             )
         if any(r < 0 for r in ratios):
             raise ConfigError(f"ratios 不允许负数，当前 {ratios}")
@@ -595,11 +617,42 @@ class SplitSpec:
                 f"若要表示「不划分」请用 mode='none'。"
             )
         object.__setattr__(self, "ratios", ratios)
-        if self.mode == "field" and not self.expression:
+        # ★ oot_expression 仅对 field 模式有意义：并入 expression 后清空字段，
+        #   避免 to_dict 把同一段 oot 序列化两遍（expression 与 oot_expression 各一次）。
+        if self.oot_expression is not None and self.mode != "field":
             raise ConfigError(
-                "mode='field' 必须提供 expression="
-                "{'train': ..., 'val': ..., 'test': ...}"
+                f"oot_expression 仅用于 mode='field'（第四段 oot 的字段表达式），"
+                f"当前 mode={self.mode!r}"
             )
+        # ★ field 模式收口：oot_expression 并入 expression（expr_oot 的直传形态）
+        if self.mode == "field":
+            expr_map = dict(self.expression or {})
+            if self.oot_expression:
+                expr_map["oot"] = str(self.oot_expression)
+                object.__setattr__(self, "oot_expression", None)
+            # oot 段的三种来源（表达式 / oot_expression / oot_months）至少要有
+            # 一个，其余段至少要有 train/val/test 之一 —— 全空才是真缺配置。
+            has_oot = "oot" in expr_map or self.oot_months is not None
+            if not has_oot and not any(
+                k in expr_map for k in ("train", "val", "test")
+            ):
+                raise ConfigError(
+                    "mode='field' 必须提供 expression="
+                    "{'train': ..., 'val': ..., 'test': ..., 'oot': ...}"
+                    "（oot 可选：表达式 / oot_expression / oot_months 三选一给出，"
+                    "其余段至少要有 train/val/test 之一）"
+                )
+            object.__setattr__(self, "expression", expr_map or None)
+            # ★ oot_months 与「表达式形态的 oot」二选一：两者都给了会静默二选一 ⇒ 直接报错。
+            #   注意 field 模式下 train/val/test 的表达式与 oot_months **可以共存**
+            #   （只有 oot 段的决定权才二选一），所以只看 expression 里有没有 oot 键。
+            if self.oot_months is not None and "oot" in expr_map:
+                raise ConfigError(
+                    "oot_months 与 expression['oot'] 二选一：月份列表与字段表达式同时"
+                    "给出会让「oot 段由谁决定」变得不可见。\n"
+                    f"★ oot_months = {self.oot_months!r}\n"
+                    f"★ expression['oot'] = {expr_map.get('oot')!r}"
+                )
         if self.mode == "stratified" and self.stratify_by is not None:
             if not str(self.stratify_by).strip():
                 raise ConfigError("stratify_by 不能是空白字符串（留空请传 None）")
@@ -611,10 +664,18 @@ class SplitSpec:
 
         兼容三种写法（契约与历史配置里都出现过，统一在此收口）：
 
-        * ``{"mode": "random", "ratios": [0.7,0.2,0.1], "seed": 42}``
-        * ``{"mode": "random", "train": 0.7, "val": 0.2, "test": 0.1}``
+        * ``{"mode": "random", "ratios": [0.7,0.2,0.1,0.0], "seed": 42}``
+        * ``{"mode": "random", "train": 0.7, "val": 0.2, "test": 0.1, "oot": 0.0}``
         * ``{"mode": "random", "train": {"ratio": 0.7, "seed": 42}, ...}``
         * ``{"mode": "field", "field": {"column": "month", "expr_train": "..."}}``
+
+        ★★ oot 的两种写法
+        -----------------
+        * 比例形态：``ratios`` 的第 4 项 / 顶层 ``oot`` 键（``random`` /
+          ``stratified`` 模式）；
+        * 表达式形态：``field.expr_oot`` / ``expression.oot``（``field`` 模式）；
+        * 月份列表形态：顶层 ``oot_months``（``field`` / ``none`` 模式）——
+          时间列取值完全落在列表里的行划入 oot 段。
         """
         cfg: Mapping[str, Any] = config or {}
         if not isinstance(cfg, Mapping):
@@ -631,12 +692,17 @@ class SplitSpec:
                 ratios = tuple(float(r) for r in raw_ratios)
             except (TypeError, ValueError) as exc:
                 raise ConfigError(f"ratios 必须是数字序列，收到 {raw_ratios!r}") from exc
+            # ★ 向后兼容：旧 3 段配置（train/val/test 合计 1）自动补 oot=0。
+            #   直构造 SplitSpec(ratios=3 项) 仍会报错 —— 落盘/复算一律走 from_config，
+            #   补全只在这里发生，保证「旧 config 照常工作，oot 段为空掩码」。
+            if len(ratios) < len(_SUBSET_NAMES):
+                ratios = ratios + (0.0,) * (len(_SUBSET_NAMES) - len(ratios))
         else:
             ratios = tuple(
                 _coerce_ratio(cfg.get(name), name) for name in _SUBSET_NAMES
             )
             if all(r == 0.0 for r in ratios):
-                ratios = (1.0, 0.0, 0.0) if mode == "none" else (0.7, 0.2, 0.1)
+                ratios = (1.0, 0.0, 0.0, 0.0) if mode == "none" else (0.7, 0.2, 0.1, 0.0)
 
         seed_raw = cfg.get("seed")
         if seed_raw is None:
@@ -653,7 +719,7 @@ class SplitSpec:
         expression = cfg.get("expression")
         if expression is not None and not isinstance(expression, Mapping):
             raise ConfigError(
-                "expression 必须是 {'train': ..., 'val': ..., 'test': ...} 映射"
+                "expression 必须是 {'train': ..., 'val': ..., 'test': ..., 'oot': ...} 映射"
             )
         field_cfg = cfg.get("field")
         column = cfg.get("column")
@@ -670,6 +736,29 @@ class SplitSpec:
                 if value:
                     expr_map[name] = str(value)
 
+        # ★ expr_oot 已在上面的 field/expression 循环里收进 expr_map（_SUBSET_NAMES
+        #   含 oot）⇒ 这里只剩 oot_months 的形态清洗；oot_expression 仅供
+        #   SplitSpec 直接构造时传表达式用。
+        oot_expression = None
+        oot_months = cfg.get("oot_months")
+        if oot_months is not None:
+            if isinstance(oot_months, str):
+                # 单个字符串按「一个月份」处理（避免把逗号串当成一个月）
+                oot_months = [oot_months]
+            if not isinstance(oot_months, (list, tuple)):
+                raise ConfigError(
+                    f"oot_months 必须是月份字符串列表，收到 {type(oot_months).__name__}"
+                )
+            cleaned: list[str] = []
+            for item in oot_months:
+                text = str(item).strip()
+                if not text:
+                    raise ConfigError("oot_months 不能包含空月份字符串")
+                cleaned.append(text)
+            if not cleaned:
+                raise ConfigError("oot_months 不能是空列表（omit 或传 None 表示不划分 oot）")
+            oot_months = cleaned
+
         stratify_by = cfg.get("stratify_by")
         time_column = cfg.get("time_column")
         return cls(
@@ -680,36 +769,55 @@ class SplitSpec:
             column=None if column in (None, "") else str(column),
             expression=expr_map or None,
             time_column=None if time_column in (None, "") else str(time_column),
+            oot_expression=oot_expression,
+            oot_months=oot_months,
         )
 
     # -- 序列化 ---------------------------------------------------------- #
     def to_dict(self) -> dict:
-        """落盘用（``split/split.json``）；字段名与 tool-contract 对齐。"""
-        return {
+        """落盘用（``split/split.json``）；字段名与 tool-contract 对齐（snake_case）。"""
+        out: dict = {
             "mode": self.mode,
             "ratios": [float(r) for r in self.ratios],
             "train": {"ratio": float(self.ratios[0]), "seed": self.seed},
             "val": {"ratio": float(self.ratios[1])},
             "test": {"ratio": float(self.ratios[2])},
+            "oot": {"ratio": float(self.ratios[3])},
             "seed": self.seed,
             "stratify_by": self.stratify_by,
             "column": self.column,
             "expression": dict(self.expression) if self.expression else None,
             "time_column": self.time_column,
         }
+        if self.oot_expression is not None:
+            out["oot_expression"] = self.oot_expression
+        if self.oot_months is not None:
+            out["oot_months"] = list(self.oot_months)
+        return out
 
 
 @dataclass(frozen=True)
 class SplitResult:
     """一次划分的结果（掩码 + 计数 + 描述 + 指纹）。
 
-    掩码与输入 ``df`` 同索引、``dtype=bool``；三个子集互斥（不重叠）。
+    掩码与输入 ``df`` 同索引、``dtype=bool``；四个子集互斥（不重叠）。
     """
 
     spec: SplitSpec
     train_mask: Any
     val_mask: Any
     test_mask: Any
+    oot_mask: Any
+    """时间外样本（oot）掩码。
+
+    ★ oot 只用于时间外评估，**不进训练与调参**
+    ----------------------------------------
+    oot 段的全部价值在于「未参与选择过的样本」—— 若让它参与训练或调参，
+    时间外评估就失去了独立参考意义（等于把 oot 当成了 test）。
+    ⇒ 初筛 / 精筛 / 调参一律只取 train / train+val；
+      oot 只在评价阶段被读取与打分。
+    """
+
     counts: Mapping[str, int]
     ratios: Mapping[str, float]
     description: str
@@ -717,20 +825,21 @@ class SplitResult:
     warnings: tuple[str, ...] = ()
 
     def mask(self, subset: str) -> Any:
-        """按名取掩码（``train`` / ``val`` / ``test``）。"""
+        """按名取掩码（``train`` / ``val`` / ``test`` / ``oot``）。"""
         if subset not in _SUBSET_NAMES:
             raise ConfigError(f"未知子集 {subset!r}，可选：{list(_SUBSET_NAMES)}")
         return getattr(self, f"{subset}_mask")
 
     def masks(self) -> dict[str, Any]:
+        """全部子集掩码（按 ``_SUBSET_NAMES`` 顺序）。"""
         return {name: self.mask(name) for name in _SUBSET_NAMES}
 
     def subset(self, df, subset: str):
         """返回 ``df`` 中属于该子集的行（新对象，不改原 df）。"""
         return df.loc[self.mask(subset)]
 
-    def frames(self, df) -> tuple[Any, Any, Any]:
-        """返回 ``(train, val, test)`` 三个子集（评价阶段直接用）。"""
+    def frames(self, df) -> tuple[Any, Any, Any, Any]:
+        """返回 ``(train, val, test, oot)`` 四个子集（评价阶段直接用）。"""
         return tuple(self.subset(df, name) for name in _SUBSET_NAMES)  # type: ignore[return-value]
 
     def to_dict(self) -> dict:
@@ -746,23 +855,40 @@ class SplitResult:
         }
 
 
-def _allocate(n_rows: int, ratios: Sequence[float]) -> tuple[int, int, int]:
-    """按比例分配行数；保证三段之和恰为 ``n_rows``（不丢行、不重复）。
+def _allocate(n_rows: int, ratios: Sequence[float]) -> tuple[int, ...]:
+    """按比例分配行数；保证各段之和恰为 ``n_rows``（不丢行、不重复）。
 
     ★ 用 ``floor(x + 0.5)`` 而不是 ``round``：Python 的 ``round`` 是银行家舍入
       （``round(0.5) == 0``），在极小样本下会让 train 段凭空少一行。
+    ★ 段数由 ``ratios`` 长度决定（3 段旧口径 / 4 段新口径共用本函数）。
     """
     if n_rows <= 0:
-        return (0, 0, 0)
-    cum1 = int(np.floor(n_rows * float(ratios[0]) + 0.5))
-    cum2 = int(np.floor(n_rows * (float(ratios[0]) + float(ratios[1])) + 0.5))
-    cum1 = max(0, min(cum1, n_rows))
-    cum2 = max(cum1, min(cum2, n_rows))
-    return (cum1, cum2 - cum1, n_rows - cum2)
+        return (0,) * len(ratios)
+    # 累积切点：第 k 段结束时的累计行数，保证不减、不超过 n_rows
+    cuts: list[int] = []
+    cum = 0.0
+    for r in ratios[:-1]:
+        cum += float(r)
+        cut = int(np.floor(n_rows * cum + 0.5))
+        cut = min(max(cut, cuts[-1] if cuts else 0), n_rows)
+        cuts.append(cut)
+    sizes: list[int] = []
+    prev = 0
+    for cut in cuts:
+        sizes.append(cut - prev)
+        prev = cut
+    sizes.append(n_rows - prev)
+    return tuple(sizes)
 
 
 def _fingerprint(*masks) -> str:
-    """掩码指纹：三段掩码按位打包后取 SHA256 前 16 位。"""
+    """掩码指纹：全部子集掩码按位打包后取 SHA256 前 16 位。
+
+    ★ oot 纳入指纹的必要性
+    ---------------------
+    oot 是划分的一部分 ⇒ 掩码变了指纹必须变，否则「oot 段从 100 行变成 0 行」
+    这类变化在 split.json 里完全不可见（与 train/val/test 的口径漂移同理）。
+    """
     import hashlib
 
     h = hashlib.sha256()
@@ -770,6 +896,104 @@ def _fingerprint(*masks) -> str:
         h.update(np.asarray(mask, dtype=bool).tobytes())
         h.update(b"|")
     return h.hexdigest()[:16]
+
+
+def _month_sort_key(value) -> tuple[int, int, str]:
+    """把月份字符串解析成可比较的 (年, 月, 原串)（与文件级 helper 同语义）。"""
+    import re
+
+    s = str(value).strip()
+    nums = re.findall(r"\d+", s)
+    if len(nums) >= 2:
+        return (int(nums[0]), int(nums[1]), s)
+    if len(nums) == 1:
+        return (0, int(nums[0]), s)
+    return (0, 0, s)
+
+
+def oot_from_months(
+    spec_or_config: SplitSpec | Mapping[str, Any] | None,
+    df,
+    *,
+    time_column: Optional[str] = None,
+) -> Any:
+    """按月份列表切出 oot（时间外）掩码 —— **只用于时间外评估，不进训练与调参**。
+
+    ★★ 口径（为什么单独一个函数）
+    ------------------------------
+    oot 段与 train/val/test 的根本区别：它**不参与任何筛选与调参决策**，
+    只在时间外评估阶段被读取与打分。把月份列表 → 掩码的逻辑收口在这里，
+    tools/split.py 与 models/data.py 都能复用同一份口径，避免各自实现一遍。
+
+    Parameters
+    ----------
+    spec_or_config
+        :class:`SplitSpec`（取 ``spec.oot_months``）或 tool-contract 的
+        ``config`` 映射（取 ``config.oot_months``）。两者都未给
+        ``oot_months`` ⇒ 返回全 False 空掩码（旧 3 段配置照常工作）。
+    df
+        待划分数据框。
+    time_column
+        时间列名；缺省时依次取 ``spec.time_column`` / config 的
+        ``time_column``，仍缺省时抛 ``ConfigError``。
+
+    Returns
+    -------
+    pandas.Series
+        与 ``df`` 同索引的 bool 掩码：时间列取值**完全等于**列表中某个月的行
+        为 True，其余为 False（列表为空 ⇒ 全 False）。
+
+    Raises
+    ------
+    ConfigError
+        ``oot_months`` 与字段表达式同时给出（二选一冲突）、时间列缺失。
+    DataError
+        ``time_column`` 不在数据里。
+
+    ★ 语义提醒
+    ----------
+    月份匹配是**精确等值**（``==``），不是「区间覆盖」：``["2026年3月"]`` 只匹配
+    恰好是「2026年3月」的行。若月份写法不统一（``2026-03`` vs ``2026年3月``），
+    会一行业都匹配不上 —— 此时 ``split_frame`` 会给出「未覆盖」告警，
+    而不是静默得到空 oot。
+    """
+    import pandas as pd
+
+    cfg: Mapping[str, Any] = {}
+    spec: Optional[SplitSpec] = None
+    if isinstance(spec_or_config, SplitSpec):
+        spec = spec_or_config
+    elif isinstance(spec_or_config, Mapping):
+        cfg = spec_or_config
+    if spec is None:
+        spec = SplitSpec.from_config(cfg)
+    months = spec.oot_months
+    if months is None:
+        months = cfg.get("oot_months")
+    if months is None:
+        return pd.Series(False, index=df.index, dtype=bool)
+
+    # ★ 与「表达式形态的 oot」二选一（field 模式下 train/val/test 表达式可共存）
+    expr_oot = (spec.expression or {}).get("oot") or cfg.get("expression", {}).get("oot")
+    if expr_oot:
+        raise ConfigError(
+            "oot_months 与 expression['oot'] 二选一：月份列表与字段表达式同时给出"
+            "会让「oot 段由谁决定」变得不可见"
+        )
+
+    column = time_column or spec.time_column or cfg.get("time_column")
+    if not column:
+        raise ConfigError(
+            "oot_from_months 需要时间列：请传 time_column，或让 spec/config 带 time_column"
+        )
+    if column not in df.columns:
+        raise DataError(
+            f"时间列 {column!r} 不在数据里。★ 数据实际列名（前 20 个）："
+            f"{list(df.columns)[:20]}"
+        )
+    values = df[column].astype(str)
+    wanted = {str(m).strip() for m in months}
+    return values.isin(wanted)
 
 
 def _build_result(
@@ -788,10 +1012,11 @@ def _build_result(
         train_mask=masks["train"],
         val_mask=masks["val"],
         test_mask=masks["test"],
+        oot_mask=masks["oot"],
         counts=counts,
         ratios=ratios,
         description=description,
-        fingerprint=_fingerprint(masks["train"], masks["val"], masks["test"]),
+        fingerprint=_fingerprint(*(masks[name] for name in _SUBSET_NAMES)),
         warnings=tuple(warnings),
     )
 
@@ -857,10 +1082,17 @@ def split_frame(
         all_mask = pd.Series(True, index=index, dtype=bool)
         empty = pd.Series(False, index=index, dtype=bool)
         note = "未划分：全部样本用于训练与评估（指标不代表样本外表现）"
+        masks = {"train": all_mask, "val": empty, "test": empty, "oot": empty}
+        # oot_months 形态：none 模式下也允许按月份切出 oot（时间外评估口径）
+        if spec.oot_months is not None:
+            try:
+                masks["oot"] = oot_from_months(spec, df)
+            except (ConfigError, DataError) as exc:
+                raise ConfigError(f"mode='none' 的 oot_months 无法切分：{exc}") from exc
         return _build_result(
             spec,
             df,
-            {"train": all_mask, "val": empty, "test": empty},
+            masks,
             description=note,
             warnings=(note,),
         )
@@ -881,7 +1113,13 @@ def split_frame(
                 continue
             masks[name] = compile_expression(text).evaluate(df)
 
+        # ★ oot_months 形态：oot 段由月份列表决定（expression 里不会有 oot 键，
+        #   互斥校验已在 SplitSpec.__post_init__ 保证二者不同时给出）。
+        if spec.oot_months is not None:
+            masks["oot"] = oot_from_months(spec, df)
+
         # 子集必须互斥：重叠会让同一行同时进 train 与 test ⇒ 指标虚高且不可见
+        # （循环按 _SUBSET_NAMES 遍历，自动覆盖 train/val/test/oot 四段）
         for i, a in enumerate(_SUBSET_NAMES):
             for b in _SUBSET_NAMES[i + 1:]:
                 overlap = int((masks[a] & masks[b]).sum())
@@ -892,11 +1130,12 @@ def split_frame(
                         f"★ {a} = {expr_map.get(a)!r}\n★ {b} = {expr_map.get(b)!r}"
                     )
 
-        covered = masks["train"] | masks["val"] | masks["test"]
+        covered = masks["train"] | masks["val"] | masks["test"] | masks["oot"]
         uncovered = int((~covered).sum())
         if uncovered:
             warn.append(
-                f"字段划分未覆盖 {uncovered} 行（不落入 train/val/test 任一条件）⇒ "
+                f"字段划分未覆盖 {uncovered} 行"
+                f"（不落入 train/val/test/oot 任一条件）⇒ "
                 f"这些样本被排除，不参与任何计算"
             )
         desc = (
@@ -913,13 +1152,16 @@ def split_frame(
 
     if spec.mode == "random":
         order = rng.permutation(n)
-        n_train, n_val, _n_test = _allocate(n, spec.ratios)
-        masks["train"][order[:n_train]] = True
-        masks["val"][order[n_train:n_train + n_val]] = True
-        masks["test"][order[n_train + n_val:]] = True
+        sizes = _allocate(n, spec.ratios)
+        pos = 0
+        for name, size in zip(_SUBSET_NAMES, sizes):
+            masks[name][order[pos:pos + size]] = True
+            pos += size
         desc = (
-            f"随机划分（seed={spec.seed}）：train {int(masks['train'].sum())} / "
-            f"val {int(masks['val'].sum())} / test {int(masks['test'].sum())} 行"
+            f"随机划分（seed={spec.seed}）："
+            + " / ".join(
+                f"{name} {int(masks[name].sum())} 行" for name in _SUBSET_NAMES
+            )
         )
     else:  # stratified
         strat_col = spec.stratify_by or target
@@ -938,15 +1180,17 @@ def split_frame(
         for code in range(len(uniques)):
             pos = np.flatnonzero(codes == code)
             m = int(pos.size)
-            a, b, _c = _allocate(m, spec.ratios)
+            sizes = _allocate(m, spec.ratios)
             shuffled = rng.permutation(m)
-            masks["train"][pos[shuffled[:a]]] = True
-            masks["val"][pos[shuffled[a:a + b]]] = True
-            masks["test"][pos[shuffled[a + b:]]] = True
+            start = 0
+            for name, size in zip(_SUBSET_NAMES, sizes):
+                masks[name][pos[shuffled[start:start + size]]] = True
+                start += size
         desc = (
             f"分层划分（按 {strat_col}，seed={spec.seed}）："
-            f"train {int(masks['train'].sum())} / val {int(masks['val'].sum())} / "
-            f"test {int(masks['test'].sum())} 行"
+            + " / ".join(
+                f"{name} {int(masks[name].sum())} 行" for name in _SUBSET_NAMES
+            )
         )
         n_levels = int(len(uniques))
         if n_levels > max(2, n // 10):

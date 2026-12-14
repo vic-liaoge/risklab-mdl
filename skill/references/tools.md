@@ -474,6 +474,56 @@ run_id / 算法 / val KS / val AUC / PSI / 状态 / 是否已确认。
 ——把差距值原样转述，并给用户三条路：①回去降复杂度/加筛选重训 ②换算法 ③**显式**调阈值（要写清风险）。
 PSI 未计算时只校验 KS，`warnings` 会明说「不代表跨期稳定」。
 
+<!-- tool: model_document -->
+### model_document —— 模型文档（环节 9 交付物，V3）
+
+**何时调用**：run 训练并评价之后，要一份给建模评审/业务看的模型文档时。
+**只读 run 产物、不重算**；二分类出固定 6 sheet（概览 / 分月表现 / 分箱WOE / 分组评估 / PSI / 特征重要性）。
+
+**入参示例**：
+
+```json
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542"}
+```
+
+**结果解读**：`data.document_path`（`runs/<run_id>/模型文档.xlsx`）、`data.sheets`（各 sheet 行数）。
+数据缺失时哪些 sheet 降级会在 `warnings` 里明说；分箱 WOE 表按样本集独立拟合，
+跨样本集不可直接比较（口径见 [metrics.md](metrics.md)）。
+
+<!-- tool: model_score -->
+### model_score —— 逐客户打分明细（环节 9 交付物，V3）
+
+**何时调用**：run 已确认（或晋升为 candidate）后，要对**外部新数据**出逐客户分数时。
+**仅对 stage ∈ {candidate, confirmed} 的 run 可用**（E5 注册表），其余返回 `needs_user_input`。
+
+**入参示例**：
+
+```json
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542",
+ "data_path": "D:/work/new_applications.csv"}
+```
+
+**结果解读**：`data.score_path`（`runs/<run_id>/score/打分明细_<时间码>.csv`），列含
+`predict_proba` + `fico_score`（多分类另有逐类概率列）。喂原始数据时按模型包 `encode_meta`
+复现训练期编码；缺列/训练期未见取值**当场报错**，绝不静默补 0。
+
+<!-- tool: model_scorecard -->
+### model_scorecard —— 标准评分卡（环节 9 交付物，V3）
+
+**何时调用**：run 是 **lr + 全 WOE 编码**（`preprocess_apply(encode=woe)` 后训练）时，
+要业务可解释的逐特征打分加总形式。评分卡与模型包是同一套数 —— 加总分必须等于 `fico_score`。
+
+**入参示例**：
+
+```json
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542",
+ "config": {"base_point": 600, "pdo": 40}}
+```
+
+**结果解读**：`data.scorecard_path`（`runs/<run_id>/scorecard.xlsx`：评分卡表 +
+一致性校验 sheet）。不满足 lr+WOE 前置时返回 `needs_user_input` 并说明缺什么；
+加总分与 `fico_score` 不一致时报 `scorecard_mismatch`（这是硬校验，不是告警）。
+
 <!-- tool: report_build -->
 ### report_build —— 汇总报告（只读产物、不重算）
 

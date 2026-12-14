@@ -1,9 +1,9 @@
-"""T6 验收 ①③：skill 包契约 —— 20 工具覆盖、旧交互关键词清零、三份 MCP 配置可握手。
+"""T6 验收 ①③：skill 包契约 —— 23 工具覆盖、旧交互关键词清零、三份 MCP 配置可握手。
 
 三段断言对应三条硬要求：
 
 ① **工具覆盖 100%**：工具名不是手抄的，而是从 `server.build_server().list_tools()`
-   现取（20 个）；`skill/references/` 里每个工具**有且仅有**一段
+   现取（23 个）；`skill/references/` 里每个工具**有且仅有**一段
    「何时调用 / 入参示例 / 结果解读」，用 `<!-- tool: <名字> -->` 标记定位，
    段内必须同时出现三段小标题和至少一个代码块。
    多一个标记（比如把某个工具写两遍）或少一个工具，测试都会红。
@@ -35,9 +35,15 @@ from typing import Any, Dict, List
 
 import pytest
 
-from risklab_mdl.server import build_server
-
 ROOT = Path(__file__).resolve().parents[1]
+# 必须用本仓库 src（否则会 import 到已安装的同名包，工具集对不上）。
+# ★ 不要在模块级清 sys.modules：pytest 按字母序先导入本文件之前的测试模块，
+#   它们已持有旧模块对象；清缓存会迫使后续 import 重建一份「同名不同对象」的包，
+#   导致 assertRaises/类身份比较随机失败（pickle 报 not the same object 同源）。
+sys.path.insert(0, str(ROOT / "src"))
+
+from risklab_mdl.server import build_server  # noqa: E402
+
 SKILL_DIR = ROOT / "skill"
 REFERENCES_DIR = SKILL_DIR / "references"
 MCP_DIR = ROOT / "mcp"
@@ -51,7 +57,7 @@ REQUIRED_SECTIONS = ("何时调用", "入参示例", "结果解读")
 LEGACY_KEYWORDS = ("弹窗", "参数文档", "flow_run_step", "flow_get_prompt", "HTML 卡片")
 
 PROTOCOL_VERSION = "2025-06-18"
-CLIENT_INFO = {"name": "risklab-mdl-v2-t6-tests", "version": "2.0.0"}
+CLIENT_INFO = {"name": "risklab-mdl-v3-t6-tests", "version": "3.0.0"}
 SESSION_TIMEOUT = 180.0
 
 
@@ -111,10 +117,10 @@ def test_skill_md_frontmatter_and_paths() -> None:
 
 
 def test_all_twenty_tools_covered_exactly_once() -> None:
-    """20 个工具在 references 中各有一段「何时调用 / 入参示例 / 结果解读」。"""
+    """23 个工具在 references 中各有一段「何时调用 / 入参示例 / 结果解读」。"""
     names = registered_tool_names()
-    assert len(names) == 20, f"服务端工具数应为 20，实际 {len(names)}：{names}"
-    assert len(set(names)) == 20, names
+    assert len(names) == 23, f"服务端工具数应为 23，实际 {len(names)}：{names}"
+    assert len(set(names)) == 23, names
 
     blocks = iter_marker_blocks()
     counts = Counter(tool for _, tool, _ in blocks)
@@ -197,6 +203,8 @@ class _StdioClient:
     """极简 stdio MCP 客户端：只为「配置能不能真跑起来」服务。"""
 
     def __init__(self, command: str, args: List[str]) -> None:
+        import os
+
         self.process = subprocess.Popen(
             [command, *args],
             stdin=subprocess.PIPE,
@@ -205,6 +213,7 @@ class _StdioClient:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
         )
         self._inbox: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -263,7 +272,7 @@ class _StdioClient:
 
 
 def test_mcp_config_samples_handshake() -> None:
-    """用三份配置里的 command/args 真握手：initialize + tools/list 必须给出 20 个工具。"""
+    """用三份配置里的 command/args 真握手：initialize + tools/list 必须给出 23 个工具。"""
     expected = sorted(registered_tool_names())
     configs = load_mcp_configs()
     for name, config in configs.items():
@@ -293,7 +302,7 @@ def test_mcp_config_samples_handshake() -> None:
             client.notify("notifications/initialized")
             tools = (client.request(2, "tools/list").get("result") or {}).get("tools") or []
             names = sorted(tool["name"] for tool in tools)
-            assert len(names) == 20, f"{name}: tools/list 应有 20 个工具，实际 {len(names)}：{names}"
+            assert len(names) == 23, f"{name}: tools/list 应有 23 个工具，实际 {len(names)}：{names}"
             assert names == expected, f"{name}: 工具集合与 list_tools() 不一致：{names}"
             for tool in tools:
                 assert tool.get("description"), f"{name}: {tool['name']} 缺 description"

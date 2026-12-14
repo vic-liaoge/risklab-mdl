@@ -17,13 +17,20 @@ import subprocess
 import sys
 import threading
 import unittest
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
 from risklab_mdl import sdk as sdk_mod
 
+ROOT = Path(__file__).resolve().parents[1]
+# 子进程（python -m risklab_mdl）必须用本仓库 src，不 import 已安装的同名包
+import sys
+
+sys.path.insert(0, str(ROOT / "src"))
+
 PROTOCOL_VERSION = "2025-06-18"
-CLIENT_INFO = {"name": "risklab-mdl-v2-tests", "version": "2.0.0"}
+CLIENT_INFO = {"name": "risklab-mdl-v3-tests", "version": "3.0.0"}
 SESSION_TIMEOUT = 180.0
 
 
@@ -31,6 +38,8 @@ class StdioClient:
     """极简 MCP stdio 客户端（只为冒烟测试服务，不追求完整协议覆盖）。"""
 
     def __init__(self) -> None:
+        import os
+
         self.process = subprocess.Popen(
             [sys.executable, "-m", "risklab_mdl", "--transport", "stdio"],
             stdin=subprocess.PIPE,
@@ -39,6 +48,7 @@ class StdioClient:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
         )
         self._inbox: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._pending: Dict[Any, Dict[str, Any]] = {}
@@ -126,7 +136,7 @@ class StdioSmokeTests(unittest.TestCase):
         self.assertIn("serverInfo", self.init_result, f"initialize 缺 serverInfo：{self.init_result}")
         server_info = self.init_result["serverInfo"]
         self.assertIn("risklab", server_info.get("name", ""))
-        self.assertEqual(server_info.get("version"), "2.0.0")
+        self.assertEqual(server_info.get("version"), "3.0.0")
         self.assertIn("tools", self.init_result.get("capabilities", {}))
 
     def test_tools_list_contains_server_probe(self) -> None:
@@ -135,8 +145,9 @@ class StdioSmokeTests(unittest.TestCase):
         tools: List[Dict[str, Any]] = result.get("tools") or []
         names = [tool["name"] for tool in tools]
         self.assertIn("server_probe", names, f"tools/list 未包含 server_probe，实际：{names}")
-        # T3：数据/特征分析 6 个；T4：预处理/划分/筛选 5 个；T5：模型/过程 8 个
-        # ⇒ 合计 20 个工具（server_probe + 6 + 5 + 8）
+        # T3：数据/特征分析 6 个；T4：预处理/划分/筛选 5 个；T5：模型/过程 8 个；
+        # V3：交付工具 3 个（model_document / model_score / model_scorecard）
+        # ⇒ 合计 23 个工具（server_probe + 6 + 5 + 8 + 3）
         expected = [
             "server_probe",
             "project_init",
@@ -158,8 +169,11 @@ class StdioSmokeTests(unittest.TestCase):
             "run_compare",
             "model_confirm",
             "report_build",
+            "model_document",
+            "model_score",
+            "model_scorecard",
         ]
-        self.assertEqual(len(expected), 20, "T5 末工具集应为 server_probe + 6 + 5 + 8 = 20")
+        self.assertEqual(len(expected), 23, "V3 工具集应为 server_probe + 6 + 5 + 8 + 3 = 23")
         self.assertEqual(sorted(names), sorted(expected), f"工具集合不符预期，实际：{names}")
         by_name = {tool["name"]: tool for tool in tools}
         probe = by_name["server_probe"]
@@ -176,7 +190,7 @@ class StdioSmokeTests(unittest.TestCase):
         for key in ("ok", "status", "data", "version", "platform", "deps", "artifacts_check"):
             self.assertIn(key, payload, f"探针返回缺少 {key}：{payload}")
         self.assertTrue(payload["ok"], f"本机探针应通过：{payload.get('error')}")
-        self.assertEqual(payload["version"], "2.0.0")
+        self.assertEqual(payload["version"], "3.0.0")
         self.assertTrue(payload["artifacts_check"]["ok"], payload["artifacts_check"].get("error"))
         self.assertIn("python", payload["platform"])
         self.assertIn("mcp", payload["deps"])
@@ -211,9 +225,9 @@ class SdkAdapterTests(unittest.TestCase):
                 self.name = name
 
         with self._resolve_to(AcceptsVersion):
-            server = sdk_mod.make_server("risklab-mdl-v2", "2.0.0")
+            server = sdk_mod.make_server("risklab-mdl-v3", "3.0.0")
         self.assertIsInstance(server, AcceptsVersion)
-        self.assertEqual(captured, {"name": "risklab-mdl-v2", "version": "2.0.0"})
+        self.assertEqual(captured, {"name": "risklab-mdl-v3", "version": "3.0.0"})
 
     def test_make_server_falls_back_for_1x_class_rejecting_version(self) -> None:
         calls: List[Dict[str, Any]] = []
@@ -228,11 +242,11 @@ class SdkAdapterTests(unittest.TestCase):
                 self.name = name
 
         with self._resolve_to(OldFastMCP):
-            server = sdk_mod.make_server("risklab-mdl-v2", "2.0.0")
+            server = sdk_mod.make_server("risklab-mdl-v3", "3.0.0")
         self.assertEqual(len(calls), 2, "应先尝试带 version，再回退最小签名")
-        self.assertEqual(calls[0], {"version": "2.0.0"}, "第一次必须按 2.x 签名构造")
+        self.assertEqual(calls[0], {"version": "3.0.0"}, "第一次必须按 2.x 签名构造")
         self.assertEqual(calls[1], {}, "回退时不得再传 version")
-        self.assertEqual(server.name, "risklab-mdl-v2")
+        self.assertEqual(server.name, "risklab-mdl-v3")
 
 
 def extract_payload(result: Dict[str, Any]) -> Dict[str, Any]:

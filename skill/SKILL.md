@@ -49,7 +49,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 
 ## 3. 工具与返回协议
 
-### 3.1 工具集合（20 个，`build_server().list_tools()`）
+### 3.1 工具集合（23 个，`build_server().list_tools()`）
 
 | 家族 | 工具 |
 |---|---|
@@ -60,6 +60,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 | 预处理与划分 | `preprocess_check`、`preprocess_apply`、`dataset_split` |
 | 模型 | `model_catalog`、`model_train`、`model_tune`、`model_evaluate` |
 | 过程 | `run_list`、`run_compare`、`model_confirm`、`report_build` |
+| V3 交付 | `model_document`、`model_score`、`model_scorecard` |
 
 > **路径约定**：`project_dir` = `<CSV 同目录>/mdl-<CSV 文件名去扩展名>`，由 `project_init` 返回，
 > **不是** CSV 路径。除 `project_init` / `dataset_load` 吃 `csv_path` 外，其余工具都吃 `project_dir`。
@@ -383,6 +384,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 | 分层依据 | 目标列 / 其它类别列 | 目标列 |
 | 按字段划分的表达式 | 如 `month in ("2026-01","2026-02")` | — |
 | 时间列（可选，给 PSI 用） | 列名 | 用推断/用户指定 |
+| **OOT 时间外子集（V3）** | 不划分 OOT / 按月份列表 / 按字段表达式 `expr_oot` | 不划分 |
 
 **调哪个工具**
 
@@ -412,6 +414,12 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 | 是否调参 | 不调 / preview 看空间 / execute 执行 | 不调 |
 | 调参试验数 | **20** / 50 / 100 | 20 |
 | 调参空间 | 用默认空间 / 自定义（参数名/类型/范围） | 默认空间 |
+| **类别不平衡处理（V3）** | 不处理 / 类权重 `class_weight` | 不处理 |
+
+**V3 类别不平衡**：坏率 < 5% 时**要问用户**是否启用 `config.class_weight`
+（lgb/xgb → `scale_pos_weight`；sklearn 栈 → `class_weight="balanced"`）。
+启用后 KS/AUC 口径不变、**概率含义改变**（不再是经验坏率）——转述时必须说明；
+启用事实会记进 `metrics.json` 与模型包。
 
 **调哪个工具**
 
@@ -448,7 +456,9 @@ train/val/test 三行指标表（KS / AUC / Gini / LIFT / 样本数 / 坏样本�
 | 评估哪个 run | 从 `run_list` 里选（或用最新 run） | 最新且指标达标的 run |
 | PSI 基期 | 最早月 / 指定月 / 多月合并池 | 最早月 |
 | 确认阈值 | **KS ≥ 0.25、PSI ≤ 0.10** / 用户自定义 | 0.25 / 0.10 |
+| **KS 取哪段（V3）** | val（默认）/ oot（时间外） | val |
 | 是否出报告 | 是 / 否 | 是 |
+| **交付物（V3）** | 模型文档 / 打分明细 / 评分卡 | 按 run 形态给 |
 
 **调哪个工具**
 
@@ -462,8 +472,19 @@ train/val/test 三行指标表（KS / AUC / Gini / LIFT / 样本数 / 坏样本�
 // 9.4 确认闸门
 {"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542",
  "thresholds": {"ks_min": 0.25, "psi_max": 0.10}}
+// 9.4b V3：按时间外 KS 确认（需先有 OOT 划分）
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542",
+ "thresholds": {"ks_min": 0.25, "ks_source": "oot"}}
 // 9.5 报告
 {"project_dir": "D:/work/mdl-sample_2000"}
+// 9.6 V3 交付：模型文档（6 sheet）
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542"}
+// 9.7 V3 交付：逐客户打分明细（仅 confirmed/candidate run）
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542",
+ "data_path": "D:/work/new_applications.csv"}
+// 9.8 V3 交付：标准评分卡（lr + WOE 编码的 run）
+{"project_dir": "D:/work/mdl-sample_2000", "run_id": "20261116T213542",
+ "config": {"base_point": 600, "pdo": 40}}
 ```
 
 **如何展示**

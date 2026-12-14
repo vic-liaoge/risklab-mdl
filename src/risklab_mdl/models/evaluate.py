@@ -33,7 +33,14 @@ import numpy as np
 import pandas as pd
 
 from ..core.errors import ConfigError, DataError
-from ..core.metrics import calc_auc, calc_gini, calc_ks, calc_lift, calc_multiclass_metrics
+from ..core.metrics import (
+    auc_significance,
+    calc_auc,
+    calc_gini,
+    calc_ks,
+    calc_lift,
+    calc_multiclass_metrics,
+)
 from ..core.utils import round_finite
 
 __all__ = [
@@ -403,6 +410,32 @@ def monthly_psi(
     }
 
 
+def _mirror_warning(auc: Any, n_bad: Any, n_good: Any) -> Optional[str]:
+    """模型学反告警：``AUC < 0.5`` 时问「这个偏离在统计上显著吗」。
+
+    判据（``core.metrics.auc_significance``，Hanley-McNeil 标准误，
+    ``z = |auc - 0.5| / se``）：
+
+    * ``auc < 0.5`` 且 ``z >= 1.96`` ⇒ 方向反转**统计显著** ⇒ 模型学反；
+    * ``auc < 0.5`` 且 ``z < 1.96`` ⇒ 小样本噪声，**不告警**——
+      否则小样本模型个个都报「方向相反」，告警本身变成噪音。
+
+    样本不足（``auc_significance`` 返回 0.0）或 ``auc >= 0.5`` ⇒ 返回 ``None``。
+    """
+    if auc is None or n_bad is None or n_good is None:
+        return None
+    try:
+        z = auc_significance(float(auc), int(n_bad), int(n_good))
+    except (TypeError, ValueError):
+        return None
+    if float(auc) >= 0.5:
+        return None
+    if z >= 1.96:
+        # auc_significance 在 auc 恰为 0/1 时返回 inf（方向完全反转）—— 同样显著
+        return "模型学反（方向反转统计显著）：请检查标签方向"
+    return "方向疑似反转但不显著（噪声）"
+
+
 def evaluate_subsets(
     *,
     task: str,
@@ -411,10 +444,23 @@ def evaluate_subsets(
     bad_index: int,
     lift_pct: float = DEFAULT_LIFT_PCT,
 ) -> Dict[str, Any]:
-    """对多个子集逐一算指标。
+    """对多个子集逐一算指标，并按子集追加「模型学反」告警。
 
     ``subsets`` 形如 ``{"train": (y_codes, proba_matrix), ...}``；
     返回 ``{"train": {...}, "val": {...}, "test": {...}}``（缺失的子集不出现）。
+
+    ★ 模型学反告警（P0 接线）
+    ------------------------
+    每个子集算完指标后，对 ``auc`` / ``bad`` / ``good`` 调
+    ``core.metrics.auc_significance``（``z = |auc - 0.5| / se``）：
+
+    * ``auc < 0.5`` 且 ``z >= 1.96`` ⇒ 告警「模型学反（方向反转统计显著）：
+      请检查标签方向」；
+    * ``auc < 0.5`` 且 ``z < 1.96`` ⇒ 告警「方向疑似反转但不显著（噪声）」。
+
+    每子集一条 ``mirror_warning`` 键（**不中断**、不影响 ``status``），空子集 /
+    skipped / auc 缺失时该键为 ``None``。告警同时进 ``warnings``（由调用方
+    在 ``_measure_subsets`` / ``_evaluate_run`` 汇总）。
     """
     out: Dict[str, Any] = {}
     for name, payload in subsets.items():
@@ -428,6 +474,7 @@ def evaluate_subsets(
                 "auc": None,
                 "gini": None,
                 "lift": None,
+                "mirror_warning": None,
             }
             continue
         if task == "binary":
@@ -442,9 +489,18 @@ def evaluate_subsets(
             # 标签同样按 bad_index 二值化：二分类编码通常已是 [good, bad]，
             # 此时 bad_index=1 ⇒ y 原样；顺序被换过时不至于把好样本当坏样本
             y_bin = (np.asarray(y, dtype=float).ravel() == column).astype(int)
-            out[name] = binary_metrics(y_bin, prob, lift_pct=lift_pct)
+            block = binary_metrics(y_bin, prob, lift_pct=lift_pct)
+            block["mirror_warning"] = _mirror_warning(
+                block.get("auc"), block.get("bad"), block.get("good")
+            )
         else:
-            out[name] = multiclass_metrics(
+            block = multiclass_metrics(
                 y, proba, classes=classes, bad_index=bad_index, lift_pct=lift_pct
             )
+            # 多分类顶层 AUC 取 macro（OVR 逐类方向可能互异）；macro 为空
+            # （skipped / 无可计算类）时不告警 —— 逐类方向反转留给 per_class 排查
+            block["mirror_warning"] = _mirror_warning(
+                block.get("auc"), block.get("n"), None
+            )
+        out[name] = block
     return out

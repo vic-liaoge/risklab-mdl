@@ -205,7 +205,7 @@ class FastEndToEndTests(unittest.TestCase):
                 "time_column": "month",
             },
         )
-        self.assertEqual(split["counts"], {"train": 240, "val": 80, "test": 80})
+        self.assertEqual(split["counts"], {"train": 240, "val": 80, "test": 80, "oot": 0})
         self.assertEqual(len(split["fingerprint"]), 16)
         split_doc = json.loads((project_dir / "split" / "split.json").read_text(encoding="utf-8"))
         self.assertEqual(split_doc["fingerprint"], split["fingerprint"])
@@ -276,12 +276,19 @@ class FastEndToEndTests(unittest.TestCase):
         )
         self.assertTrue(confirm["confirmed"])
         self.assertEqual(confirm["failed_checks"], [])
-        self.assertEqual(confirm["thresholds"], LOOSE_THRESHOLDS)
+        self.assertEqual(
+            {k: v for k, v in confirm["thresholds"].items() if k != "ks_source"},
+            LOOSE_THRESHOLDS,
+        )
+        self.assertEqual(confirm["thresholds"]["ks_source"], "val")
         confirm_doc = json.loads(
             (project_dir / "final" / "confirm.json").read_text(encoding="utf-8")
         )
         self.assertEqual(confirm_doc["run_id"], run_id)
-        self.assertEqual(confirm_doc["thresholds"], LOOSE_THRESHOLDS)
+        self.assertEqual(
+            {k: v for k, v in confirm_doc["thresholds"].items() if k != "ks_source"},
+            LOOSE_THRESHOLDS,
+        )
         self.assertTrue((project_dir / "final" / "model.pkl").is_file())
 
         manifest = read_manifest(project_dir)

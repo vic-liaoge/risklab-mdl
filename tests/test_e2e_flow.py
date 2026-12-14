@@ -257,7 +257,7 @@ def test_agent_session_runs_through_nine_steps(tmp_path: Path) -> None:
             "time_column": "month",
         },
     )
-    assert split["counts"] == {"train": 1200, "val": 400, "test": 400}, split["counts"]
+    assert split["counts"] == {"train": 1200, "val": 400, "test": 400, "oot": 0}, split["counts"]
     assert split["seed"] == 42 and len(split["fingerprint"]) == 16
     for subset in ("train", "val", "test"):
         share = split["label_distribution"][subset]["shares"]["1"]
@@ -281,7 +281,7 @@ def test_agent_session_runs_through_nine_steps(tmp_path: Path) -> None:
     )
     assert preview["mode"] == "preview" and preview["tune_on"] == "val"
     assert preview["space"] and preview["space_table"] and preview["expected_trials"] == 20
-    assert preview["sample_sizes"] == {"train": 1200, "val": 400, "test": 400}
+    assert preview["sample_sizes"] == {"train": 1200, "val": 400, "test": 400, "oot": 0}
 
     train = run(
         "model_train", model_train, str(project_dir), {"algorithm": "lgb", "task": "binary", "seed": 42}
@@ -339,7 +339,7 @@ def test_agent_session_runs_through_nine_steps(tmp_path: Path) -> None:
         "model_confirm", model_confirm, str(project_dir), run_id, LOOSE_THRESHOLDS
     )
     assert confirm["confirmed"] is True and confirm["failed_checks"] == []
-    assert confirm["thresholds"] == LOOSE_THRESHOLDS, confirm["thresholds"]
+    assert confirm["thresholds"] == dict(LOOSE_THRESHOLDS, ks_source="val"), confirm["thresholds"]
     assert confirm["ks_source"] == "val", confirm["ks_source"]
     assert confirm["ks"] >= LOOSE_THRESHOLDS["ks_min"]
     assert confirm["psi"] <= LOOSE_THRESHOLDS["psi_max"]

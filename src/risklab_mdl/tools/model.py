@@ -109,6 +109,11 @@ DEFAULT_THRESHOLDS: Dict[str, float] = {"ks_min": 0.25, "psi_max": 0.10}
 #: 避免「文档写 0.05、实现按 0 罚」这类文案与实现漂移。
 DEFAULT_GAP_THRESHOLD: float = 0.05
 
+#: 评价覆盖的子集顺序（train → val → test → oot）。
+#: ``oot`` 可能整体不存在或全空（未划分 OOT 时 ``resolve_masks`` 不产出该键），
+#: 空子集记 ``status="skipped"``，**不给 0 冒充满分**。
+SUBSET_NAMES: Tuple[str, ...] = ("train", "val", "test", "oot")
+
 
 # --------------------------------------------------------------------------- #
 # 错误映射 / 小工具
@@ -205,6 +210,9 @@ class _Prepared:
     num_boost_round: int
     early_stopping_rounds: int
     lift_pct: float
+    class_weight: Any = None
+    """V3 类别不平衡开关：``scale_pos_weight`` 数值 / ``"balanced"`` / ``{0: w0, 1: w1}``；
+    None = 不处理。生效时按算法翻译成 params 键（见 _apply_class_weight）。"""
     warnings: List[str] = field(default_factory=list)
 
     def subset(self, name: str) -> Tuple[pd.DataFrame, np.ndarray]:
@@ -354,9 +362,67 @@ def _prepare(
             cfg.get("early_stopping_rounds", DEFAULT_EARLY_STOPPING_ROUNDS)
         ),
         lift_pct=float(cfg.get("lift_pct") or DEFAULT_LIFT_PCT),
+        class_weight=_normalize_class_weight(cfg.get("class_weight")),
         warnings=warnings,
     )
     return prepared, None
+
+
+def _normalize_class_weight(raw: Any) -> Any:
+    """V3：``config.class_weight`` 的形态校验（None / float>0 / "balanced" / dict）。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if raw.strip().lower() == "balanced":
+            return "balanced"
+        raise ConfigError(
+            f"config.class_weight 字符串只允许 'balanced'，收到 {raw!r}"
+        )
+    if isinstance(raw, Mapping):
+        out = {}
+        for key, value in raw.items():
+            try:
+                out[int(key)] = float(value)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ConfigError(
+                    f"config.class_weight 映射的键必须是整数类别、值必须是正数：{raw!r}"
+                ) from exc
+            if out[int(key)] <= 0:
+                raise ConfigError(f"config.class_weight 的值必须 > 0，收到 {raw!r}")
+        if not out:
+            raise ConfigError("config.class_weight 映射不能是空表")
+        return out
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"config.class_weight 必须是正数 / 'balanced' / 类别权重映射，收到 {raw!r}"
+        ) from exc
+    if value <= 0:
+        raise ConfigError(f"config.class_weight 必须 > 0，收到 {raw!r}")
+    return value
+
+
+def _apply_class_weight(params: Dict[str, Any], algorithm: str, class_weight: Any) -> List[str]:
+    """V3：把 ``class_weight`` 翻译成该算法的原生参数键（params 已显式给同名键不覆盖）。"""
+    if class_weight is None:
+        return []
+    warnings: List[str] = []
+    if algorithm in ("lgb", "xgb"):
+        key = "scale_pos_weight"
+    else:
+        key = "class_weight"
+    if key in params:
+        warnings.append(
+            f"params 里已显式给 {key}：config.class_weight 不覆盖（调用方优先）"
+        )
+        return warnings
+    params[key] = class_weight
+    warnings.append(
+        f"类别不平衡处理已启用：{algorithm} 注入 {key}={class_weight}"
+        "（KS/AUC 口径不变，但**概率含义改变**：不再是经验坏率）"
+    )
+    return warnings
 
 
 def _matrix_for(package: ModelPackage, X: pd.DataFrame) -> Tuple[np.ndarray, List[Any]]:
@@ -373,6 +439,8 @@ def _fit_and_measure(
     X_train, y_train = prepared.subset("train")
     X_val, y_val = prepared.subset("val")
     warnings: List[str] = list(prepared.warnings) + list(extra_warnings or [])
+    params = dict(params or {})
+    warnings.extend(_apply_class_weight(params, prepared.algorithm, prepared.class_weight))
     outcome = fit_model(
         algorithm=prepared.algorithm,
         task=prepared.task,
@@ -413,8 +481,13 @@ def _label_digest(encoding: LabelEncoding) -> str:
 def _measure_subsets(
     prepared: _Prepared, package: ModelPackage
 ) -> Tuple[Dict[str, Any], List[str]]:
+    """训练期子集指标（train/val/test/oot）+ 模型学反告警汇总。"""
     subsets: Dict[str, Tuple[Any, Any]] = {}
-    for name in ("train", "val", "test"):
+    for name in SUBSET_NAMES:
+        mask = prepared.masks.get(name)
+        if mask is None:
+            subsets[name] = (None, None)
+            continue
         X, y = prepared.subset(name)
         if len(X) == 0:
             subsets[name] = (None, None)
@@ -435,6 +508,10 @@ def _measure_subsets(
         if prepared.task == "multiclass":
             for note in block.get("notes") or []:
                 warnings.append(f"{name}: {note}")
+        # 模型学反告警（evaluate_subsets 已算好，这里汇总进 warnings）
+        mirror = block.get("mirror_warning")
+        if mirror:
+            warnings.append(f"{name} {mirror}")
     return metrics, warnings
 
 
@@ -446,6 +523,7 @@ def _metrics_document(
     psi: Optional[Mapping[str, Any]] = None,
     warnings: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
+    """run 的 metrics 文档：按 SUBSET_NAMES 遍历 subsets（oot 自动进入）。"""
     doc: Dict[str, Any] = {
         "schema": METRICS_SCHEMA,
         "version": __version__,
@@ -465,7 +543,7 @@ def _metrics_document(
         else {"enabled": False, "reason": "未运行 model_evaluate：PSI 未计算"},
         "warnings": list(warnings or []),
     }
-    for name in ("train", "val", "test"):
+    for name in SUBSET_NAMES:
         doc[name] = metrics.get(name, {"status": "skipped", "reason": "子集为空"})
     if prepared.task == "multiclass":
         doc["multi"] = {
@@ -475,14 +553,14 @@ def _metrics_document(
                 "weighted": doc[name].get("weighted", {}),
                 "bad_class": doc[name].get("bad_class", {}),
             }
-            for name in ("train", "val", "test")
+            for name in SUBSET_NAMES
         }
     return doc
 
 
 def _flat_metrics(metrics: Mapping[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
-    for name in ("train", "val", "test"):
+    for name in SUBSET_NAMES:
         block = metrics.get(name) or {}
         out[name] = {
             key: block.get(key)
@@ -554,6 +632,7 @@ def model_train(
             "num_boost_round": prepared.num_boost_round,
             "early_stopping_rounds": prepared.early_stopping_rounds,
             "lift_pct": prepared.lift_pct,
+            "class_weight": prepared.class_weight,
             "classes": list(prepared.encoding.classes),
             "bad_class": prepared.encoding.bad_class,
             "sample_sizes": prepared.counts(),
@@ -742,6 +821,8 @@ def model_tune(
             early_stopping_rounds=prepared.early_stopping_rounds,
             lift_pct=prepared.lift_pct,
             seed=prepared.seed,
+            algorithm=prepared.algorithm,
+            class_weight=prepared.class_weight,
         )
 
         def _trial_fn(params: Dict[str, Any], trial_index: int):
@@ -796,6 +877,7 @@ def model_tune(
             "num_boost_round": prepared.num_boost_round,
             "early_stopping_rounds": prepared.early_stopping_rounds,
             "lift_pct": prepared.lift_pct,
+            "class_weight": prepared.class_weight,
             "classes": list(prepared.encoding.classes),
             "bad_class": prepared.encoding.bad_class,
             "sample_sizes": prepared.counts(),
@@ -1079,7 +1161,11 @@ def _evaluate_run(
     warnings = list(prepared.warnings)
 
     subsets: Dict[str, Tuple[Any, Any]] = {}
-    for name in ("train", "val", "test"):
+    for name in SUBSET_NAMES:
+        mask = prepared.masks.get(name)
+        if mask is None:
+            subsets[name] = (None, None)
+            continue
         X, y = prepared.subset(name)
         if len(X) == 0:
             subsets[name] = (None, None)
@@ -1096,6 +1182,10 @@ def _evaluate_run(
     for name, block in metrics.items():
         if block.get("status") == "skipped":
             warnings.append(f"{name} 子集指标跳过：{block.get('reason')}")
+        # 模型学反告警（evaluate_subsets 已算好，这里汇总进 warnings）
+        mirror = block.get("mirror_warning")
+        if mirror:
+            warnings.append(f"{name} {mirror}")
 
     # ---------- PSI ----------
     time_column, psi_reason = available_time_column(prepared.frame, manifest, cfg)
@@ -1126,7 +1216,7 @@ def _evaluate_run(
 
     # ---------- 评价表 ----------
     rows = []
-    for name in ("train", "val", "test"):
+    for name in SUBSET_NAMES:
         block = metrics.get(name) or {}
         rows.append(
             {
@@ -1145,7 +1235,7 @@ def _evaluate_run(
     tables["metrics_by_subset"] = pd.DataFrame(rows)
     if prepared.task == "multiclass":
         per_class_rows = []
-        for name in ("train", "val", "test"):
+        for name in SUBSET_NAMES:
             for record in (metrics.get(name) or {}).get("per_class") or []:
                 per_class_rows.append({"subset": name, **record})
         tables["per_class_metrics"] = pd.DataFrame(per_class_rows)
@@ -1218,6 +1308,8 @@ def _evaluate_run(
         status="evaluated",
         metrics_patch=run_metrics_summary(metrics_doc),
         paths_patch={"evaluation": layout.rel(files.evaluation_dir)},
+        # E5：评价通过 ⇒ 晋升 candidate（可对外出分）
+        stage="candidate",
     )
     artifacts = [layout.rel(files.metrics_path)] + [layout.rel(p) for p in written]
     artifacts += [layout.rel(p) for p in chart_paths]
@@ -1279,7 +1371,11 @@ def model_evaluate(
 # --------------------------------------------------------------------------- #
 # model_confirm
 # --------------------------------------------------------------------------- #
-def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """确认闸门阈值：``ks_min`` / ``psi_max``（数值）+ ``ks_source``（子集名或 None）。
+
+    ``ks_source`` 可选：``"val"``（默认）/ ``"oot"``（按 OOT 子集的 KS 确认）。
+    """
     thresholds = dict(DEFAULT_THRESHOLDS)
     for key in thresholds:
         if raw and raw.get(key) is not None:
@@ -1289,6 +1385,17 @@ def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, floa
                 raise ConfigError(
                     f"thresholds.{key} 必须是数字，收到 {raw[key]!r}"
                 ) from exc
+    ks_source_raw = raw.get("ks_source") if raw else None
+    if ks_source_raw is not None:
+        ks_source = str(ks_source_raw).strip().lower()
+        if ks_source not in SUBSET_NAMES:
+            raise ConfigError(
+                f"thresholds.ks_source 只允许 "
+                f"{list(SUBSET_NAMES)}（默认 val），收到 {ks_source_raw!r}"
+            )
+        thresholds["ks_source"] = ks_source
+    else:
+        thresholds["ks_source"] = "val"
     if thresholds["ks_min"] < 0 or thresholds["ks_min"] > 1:
         raise ConfigError(f"thresholds.ks_min 必须落在 [0, 1]，当前 {thresholds['ks_min']}")
     if thresholds["psi_max"] < 0:
@@ -1342,11 +1449,32 @@ def model_confirm(
 
         val = (metrics_doc or {}).get("val") or {}
         train = (metrics_doc or {}).get("train") or {}
-        ks = val.get("ks")
-        ks_source = "val"
-        if ks is None:
-            ks = train.get("ks")
-            ks_source = "train" if ks is not None else None
+        oot = (metrics_doc or {}).get("oot") or {}
+        ks_source = th.get("ks_source") or "val"
+        ks = None
+        if ks_source == "oot":
+            # 按 OOT 确认：oot 为空 / skipped（无划分 OOT）⇒ 无法确认，不回落到 val
+            oot_status = oot.get("status")
+            if oot.get("n"):
+                ks = oot.get("ks")
+                if ks is None and oot_status == "skipped":
+                    return result_needs_input(
+                        "确认闸门需要 KS：oot 子集存在但指标 skipped（"
+                        f"{oot.get('reason')}）—— 无法按 OOT 确认",
+                        "检查划分是否产出可用的 OOT 子集（坏/好两类齐备），"
+                        "或改用 thresholds.ks_source='val'（默认）",
+                    )
+            else:
+                return result_needs_input(
+                    "未划分 OOT，无法按 OOT 确认",
+                    "检查划分是否产出 OOT 子集，或改用 thresholds.ks_source='val'（默认）",
+                )
+        else:
+            ks = val.get("ks")
+            ks_source = "val"
+            if ks is None:
+                ks = train.get("ks")
+                ks_source = "train" if ks is not None else None
         psi = None
         if isinstance(metrics_doc.get("psi"), Mapping) and metrics_doc["psi"].get("enabled"):
             psi = metrics_doc["psi"].get("max_psi")
@@ -1373,7 +1501,10 @@ def model_confirm(
         }
         if ks is None:
             failed.append("ks")
-            checks.append("KS 无法计算（该子集只有一类标签）：无法通过确认闸门")
+            checks.append(
+                f"KS 无法计算（{ks_source} 子集只有一类标签或指标 skipped）："
+                "无法通过确认闸门"
+            )
         elif float(ks) < ks_min:
             failed.append("ks")
             checks.append(
@@ -1401,6 +1532,11 @@ def model_confirm(
         if n_val and n_val < 100:
             warnings.append(
                 f"val 样本量只有 {n_val} 行：确认结论的可靠性有限（阈值判断的统计波动大）"
+            )
+        if ks_source == "oot":
+            warnings.append(
+                "确认按 OOT 子集的 KS 校验（thresholds.ks_source='oot'）："
+                "OOT 是训练/调参完全未见过的样本，确认口径最严格"
             )
 
         data["checks"] = checks
@@ -1458,6 +1594,8 @@ def model_confirm(
             for entry in manifest_doc.get("runs") or []:
                 if entry.get("run_id") == rid:
                     entry["status"] = "confirmed"
+                    # E5 注册表：确认通过 ⇒ 生命周期晋升为 confirmed
+                    entry["stage"] = "confirmed"
             manifest_doc["confirmed_run"] = rid
 
         update_manifest(layout.project_dir, _mutate)

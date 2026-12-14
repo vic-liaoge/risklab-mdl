@@ -1,63 +1,64 @@
 # Changelog
 
-## 2.0.0（2026-11）
+## [3.0.0] — 2026-12-09
 
-`risklab-mdl-v2` 是「**skill 编排 + MCP 计算 + agent 交互**」三层架构的
-风控建模计算层（MCP Server）。本版本首次公开。
+V3 迭代版本：在 V2「计算层 MCP + skill 编排」基础上补齐信贷建模交付面与治理面。
 
-### 交付范围
+### 新增能力（M 系列 · 信贷建模专家视角）
 
-| 层 | 内容 |
-|---|---|
-| L2 计算层（本包） | `src/risklab_mdl/`：20 个 MCP 工具、产物契约、6 项 doctor 探针、跨平台基础设施 |
-| L1 编排层 | `skill/SKILL.md` + `references/`（tools / workflow / models / metrics / errors / artifacts） |
-| L3 接入层 | `mcp/mcp.{claude,dsh,workbuddy}.json` 三客户端配置样例 + `docs/skill使用指南.md` |
-| 验证脚本 | `scripts/check_layout.py`（产物树契约校验） |
-| 测试 | `tests/`：core 单测、工具契约、三态协议、manifest 并发、stdio 握手、skill 契约、静态红线 |
+- **M1 结构化 OOT（时间外）验证**：`dataset_split` 新增第四段 `oot`
+  （`field.expr_oot` 或 `oot_months` 月份列表），`split.json` 含 oot 掩码与指纹；
+  `model_evaluate` 输出 oot 子集指标；`model_confirm` 可选
+  `thresholds.ks_source="oot"` 按时间外 KS 确认。**oot 只进评估、结构性不进
+  训练与调参**（`tune_on=oot` 仍被 `config_invalid` 拒绝）。
+- **M2 LR + WOE 标准评分卡**：新工具 `model_scorecard`（仅 lr + WOE 编码 run 可用），
+  由 LR 系数与 WOE 表推导逐特征逐箱分值（`score = A − B·logit`，factor=pdo/ln2，
+  与 ScoreScale 同源口径）；落 `runs/<id>/scorecard.xlsx`（评分卡表 + 一致性校验 sheet）；
+  **硬校验**逐客户加总分 ≡ `predict_score` 的 fico_score（容差 1e-6），不一致报
+  `scorecard_mismatch`。
+- **M4 类别不平衡处理**：`model_train`/`model_tune` 新增 `config.class_weight`
+  （lgb/xgb → `scale_pos_weight`；sklearn 栈 → `class_weight="balanced"` 或显式映射）；
+  启用事实记入 metrics.json 与模型包；坏率 <5% 时 skill 引导用户决策。
 
-### 关键决策
+### 治理与工程（E 系列）
 
-1. **服务端不维护会话状态**：工具入参一律显式（路径 + 本步参数）；需要用户决策时返回
-   `needs_user_input`，由 skill / agent 呈现。没有服务端 session、弹窗、HTML 模板。
-2. **产物位置唯一**：项目目录只由 CSV 路径决定（`<CSV 同目录>/mdl-<CSV stem>/`），
-   已存在则复用且不清理历史 run；CSV 目录不可写 ⇒ `project_dir_not_writable`，**不静默换位置**。
-3. **run 目录名冻结**：`runs/<YYYYmmddTHHMMSS>/`，同秒冲突按秒递推，`mkdir(exist_ok=False)` 原子占位。
-4. **manifest 是唯一状态真源**：schema `risklab-mdl.manifest/1`，原子写 + 项目级 `filelock`；
-   增量变更走 `update_manifest`（锁内读改写），并发不静默覆盖；`updated_at` 严格递增。
-5. **失败必须可见**：三态 `ok / needs_user_input / error`；任何降级进 `warnings`；
-   错误必须带 code + message + 可执行 hint。禁止用空结果 + `ok:true` 掩盖失败。
-6. **计算口径先冻结再实现**：KS 同分不拆开、LIFT 尾部按权重、IV 平滑/稀疏箱合并、
-   PSI 缺失独立箱、多分类 OVR+macro（见 `docs/口径-metrics.md`）。
-7. **确认闸门默认 KS ≥ 0.25、PSI ≤ 0.10**：不达标返回 `threshold_not_met` 并给差距值；
-   通过才写 `final/` + `manifest.confirmed_run`；PSI 不可用时只校验 KS 并显式告警。
-8. **调参只允许 `tune_on=val`**：OOT/train/cv 一律 `config_invalid`（避免在测试集上调参造成数据穿越）。
-9. **报告只读产物不重算**：`report_build` 的数字全部来自 `runs/*/metrics.json` 与
-   `importance.csv`，避免「报告 KS 与确认时对不上」。
-10. **跨平台**：无 `fcntl`，用 `filelock`；无 POSIX-only 依赖；路径/编码安全写盘。
-11. **skill 层不伪造数值**：小样本 LIFT=0、PSI 不可用、指标 skipped 都如实呈现。
+- **E1 `journal.jsonl` 调用审计**：14 个实质变更类工具自动落审计行
+  （ts/tool/args_digest/result/run_id/artifact_paths）；只读工具不记；
+  `report_build` 概览含操作时间线 —— v1「拍板留痕」以工程化方式回归。
+- **E5 模型注册表**：run 条目新增 `stage`（experiment→candidate→confirmed→retired）；
+  `model_evaluate` 通过 ⇒ candidate；`model_confirm` 通过 ⇒ confirmed；
+  `model_score`/`model_scorecard` 仅放行 stage ∈ {candidate, confirmed}。
 
-### 代码组织（2.0.0 定稿）
+### P0 修复（V2 深化分析发现的泄漏路径）
 
-- 三态响应只由 `src/risklab_mdl/protocol.py` 构造；
-- 项目状态读取（manifest 角色 / CSV 定位）只由 `src/risklab_mdl/project.py` 负责；
-- 跨层共享的数值与类别工具只放在 `src/risklab_mdl/core/utils.py`，不在各层各写一份；
-- 非核心的私有 helper 统一 `_` 前缀，跨模块不再引用私有名；
-- 重依赖（lightgbm / xgboost / matplotlib）保持函数内惰性导入，入口 `core/deps.py`。
+- **预处理统计量 train 限定拟合**：`preprocess_apply` 读 `split/split.json` 复算
+  train mask，缺失填充值（mean/median/mode）、quantile 盖帽分位点、onehot 取值清单、
+  ordinal 映射**只在 train 行上拟合**（对齐 WOE 编码已有做法）；无 split 时维持全量
+  拟合但 warnings 明示泄漏风险。修复过程中顺带修掉两个真 bug：mode 填充对字符串列
+  的 `float()` 崩溃；drop/as_bin 条目未进 plan（缩进错误）。
+- **`feature_analyze` 新增 `config.fit_scope`**（默认有 split 时 train；显式 `all`
+  才全量）——初筛候选与 IV 表不再含 val/test 分布信息。
+- **`auc_significance` 接线**：`model_evaluate` 每子集按 z 检验区分「噪声方向反转
+  （z<1.96）」与「模型学反（z≥1.96 且 AUC<0.5）」，告警文案可区分。
 
-### 验证数据（Windows / Python 3.11）
+### 交付面补齐
 
-- 全量测试：`python -m pytest tests -q` 全部通过；
-- 快速 e2e：`tests/test_e2e_sample.py`（合成数据全链路，约 7 秒）；
-- 产物门禁：`scripts/check_layout.py` 退出码 0；
-- 依赖：mcp / pandas / numpy / scikit-learn / lightgbm / xgboost / matplotlib /
-  hyperopt / openpyxl / PyYAML / filelock。
+- **新工具 `model_document`**：读 run 产物生成固定 6 sheet 模型文档
+  （概览/分月表现/分箱WOE/分组评估/PSI/特征重要性）落 `runs/<id>/模型文档.xlsx`。
+- **新工具 `model_score`**：仅 candidate/confirmed run 可对**外部数据**出逐客户
+  打分明细（predict_proba + fico_score + 多分类逐类概率），落 `runs/<id>/score/`。
 
-### 未实测 / 待后续
+### 工程
 
-- Claude Code 与 WorkBuddy 客户端界面未实测（MCP 协议握手已实测）；
-- macOS / Linux、MCP SSE 传输未实测；
-- 完整调参 `execute`（20 trials）未纳入门禁耗时。
+- 工具 20 → **23**；`tests/test_skill_contract.py` 与冒烟测试同步断言。
+- `tests/conftest.py`：剔除 editable v2 的 sys.path 注入 + 固化
+  `--import-mode=importlib`（解决双包双载导致的 pickle/断言随机失败）。
+- 版本元数据：`risklab-mdl-v3` / `3.0.0`（server name / pyproject / `__version__`）。
+- skill `SKILL.md`：工具集合表、环节 7 OOT 口径、环节 8 class_weight、
+  环节 9 ks_source 与三个交付工具话术；`references/tools.md` 补三段。
 
-## 许可
+### 测试
 
-PolyForm Noncommercial License 1.0.0：允许非商业用途，禁止商业使用；完整条款见 `LICENSE`。
+536 passed + 15 subtests（全量 `--import-mode=importlib` 一次通过）。
+新增覆盖：OOT 四段划分与向后兼容、评分卡加总一致性、class_weight 全栈注入、
+journal 落盘、stage 晋升闸门、预处理 train 限定逐位一致、学反告警两类文案。

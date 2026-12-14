@@ -491,7 +491,7 @@ def summarize(results: Sequence[Check]) -> int:
 
 
 def _print_human(results: Sequence[Check]) -> None:
-    print(f"risklab-mdl-v2 doctor  v{__version__}")
+    print(f"risklab-mdl-v3 doctor  v{__version__}")
     print(
         f"{_platform.system()} {_platform.release()} | "
         f"Python {_platform.python_version()} | {sys.executable}"
@@ -542,7 +542,7 @@ def _use_utf8_stdout() -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     _use_utf8_stdout()
-    parser = argparse.ArgumentParser(description="risklab-mdl-v2 环境自检（六项探针）")
+    parser = argparse.ArgumentParser(description="risklab-mdl-v3 环境自检（六项探针）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON（供部署脚本消费）")
     args = parser.parse_args(argv)
 

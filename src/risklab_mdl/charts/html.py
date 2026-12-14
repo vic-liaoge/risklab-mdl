@@ -100,7 +100,7 @@ def build_report_html(
     subtitle: Optional[str] = None,
     charts_rel: str = "charts",
     generated_at: Optional[str] = None,
-    footer: str = "risklab-mdl-v2 自动生成",
+    footer: str = "risklab-mdl-v3 自动生成",
 ) -> Dict[str, Any]:
     """生成单文件 HTML 报告，返回 ``{path, chart_refs, warnings}``。
 

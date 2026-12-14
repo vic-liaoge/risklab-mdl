@@ -5,6 +5,11 @@
 * ``preprocess_apply`` —— 落实缺失/编码/盖帽/手动分箱规格，落四份规格产物 +
   处理后的数据 + 处理摘要（逻辑见 :mod:`risklab_mdl.preprocess.apply`）。
 
+V3 防穿越口径：``preprocess_apply`` 读 ``split/split.json`` 复算 train mask 并传给
+``validate_spec`` / ``apply_plan`` —— 缺失填充值（mean/median/mode）、quantile 盖帽
+分位点、onehot 取值清单、ordinal 映射一律**只在 train 行上拟合**；无 split 时维持
+全量拟合并在 warnings 与 ``summary.json.fit_scope`` 中显式记录该事实。
+
 本模块只做工具注册用的一层封装（签名与 MCP 注册严格对齐），不重复实现业务逻辑。
 """
 

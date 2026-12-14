@@ -57,11 +57,18 @@ class EncodeSpec:
 
 @dataclass(frozen=True)
 class FillSpec:
-    """缺失填充策略。"""
+    """缺失填充策略。
+
+    ★ ``value`` 的类型是 ``Any``（不是 float）
+    --------------------------------------
+    ``mode`` 策略的填充值可能是**字符串**（类别列的最频取值，如 ``'app'``），
+    强转 float 会让「mode 填充类别列」当场炸掉。mean/median 由 validate 层
+    保证只用于数值列，其值恒为 float。
+    """
 
     column: str
     strategy: FillStrategy = "sentinel"
-    value: float = SENTINEL_FILL_VALUE
+    value: Any = SENTINEL_FILL_VALUE
     group_by: str = ""          # strategy="group" 时的分组列
     note: str = ""
 
@@ -348,13 +355,18 @@ def apply_fill(df: pd.DataFrame, specs: Mapping[str, FillSpec]) -> pd.DataFrame:
                     f"请改用其他填充策略（mean / median / as_bin / drop）。"
                 )
             out[col] = out[col].fillna(spec.value)
-        elif spec.strategy == "mean":
-            out[col] = out[col].fillna(out[col].mean())
-        elif spec.strategy == "median":
-            out[col] = out[col].fillna(out[col].median())
-        elif spec.strategy == "mode":
-            modes = out[col].mode()
-            out[col] = out[col].fillna(modes.iloc[0] if len(modes) else np.nan)
+        elif spec.strategy in ("mean", "median", "mode"):
+            # V3：validate 阶段已按 train 行拟合并注入 spec.value（防穿越）——
+            # 有注入值就用它；没有（旧规格/未注入）才退回整列现算。
+            if spec.value is not None and spec.value is not SENTINEL_FILL_VALUE:
+                out[col] = out[col].fillna(spec.value)
+            elif spec.strategy == "mean":
+                out[col] = out[col].fillna(out[col].mean())
+            elif spec.strategy == "median":
+                out[col] = out[col].fillna(out[col].median())
+            else:  # mode
+                modes = out[col].mode()
+                out[col] = out[col].fillna(modes.iloc[0] if len(modes) else np.nan)
         elif spec.strategy == "ffill":
             out[col] = out[col].ffill()
         elif spec.strategy == "group":

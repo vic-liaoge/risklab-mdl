@@ -56,6 +56,20 @@ def _read_csv(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, encoding="utf-8", low_memory=False)
 
 
+def _read_split_doc(layout) -> Optional[Dict[str, Any]]:
+    """读 ``split/split.json``（缺失/损坏返回 None，不抛）。"""
+    path = layout.subdir("split") / "split.json"
+    if not path.is_file():
+        return None
+    try:
+        from ..platform.fs import read_json
+
+        doc = read_json(path)
+    except Exception:  # noqa: BLE001 - 损坏的划分文件不阻断特征分析
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
 def _custom_edges(
     cfg: Dict[str, Any], features: Optional[Sequence[str]]
 ) -> Optional[Dict[str, Sequence[float]]]:
@@ -146,6 +160,47 @@ def feature_analyze(
         read = read_csv_auto(csv, usecols=usecols)
         frame = read.frame
         warnings: List[str] = list(read.warnings)
+
+        # ---------- V3：IV/分箱的拟合行集（默认 train，防特征层穿越） ----------
+        fit_scope = str(cfg.get("fit_scope") or "").strip().lower()
+        split_doc = _read_split_doc(layout)
+        if fit_scope in ("", "train"):
+            if split_doc is not None:
+                try:
+                    from ..core.split import SplitSpec, split_frame
+
+                    split_result = split_frame(
+                        frame, SplitSpec.from_config(split_doc.get("spec") or {}),
+                        target=target["column"],
+                    )
+                    train_mask = split_result.mask("train")
+                    frame = frame.loc[train_mask.reindex(frame.index).fillna(False).astype(bool)]
+                    fit_scope = "train（split/split.json）"
+                    warnings.append(
+                        f"IV/分箱只在 train 子集（{int(train_mask.sum())} 行）上拟合："
+                        f"val/test 的分布信息不进 IV 读数（防特征层数据穿越）"
+                    )
+                except Exception as exc:  # noqa: BLE001 - 复算失败不阻断，退回全量并明示
+                    warnings.append(
+                        f"split/split.json 无法复算（{type(exc).__name__}: {exc}）："
+                        f"本次 IV 在全量数据上拟合"
+                    )
+                    fit_scope = "全量（split 复算失败）"
+            else:
+                fit_scope = "全量（未划分）"
+                warnings.append(
+                    "未找到 split/split.json：IV/分箱在全量数据上拟合（含 val/test 的"
+                    "标签信息，轻度数据穿越）。建议先 dataset_split 再 feature_analyze；"
+                    "确需全量口径请显式 config.fit_scope='all'"
+                )
+        elif fit_scope == "all":
+            fit_scope = "全量（显式指定）"
+        else:
+            return result_error(
+                "config_invalid",
+                f"config.fit_scope 只允许 train / all，收到 {fit_scope!r}",
+                "train（默认，有 split 时仅用 train 行拟合）/ all（显式全量口径）",
+            )
 
         roles = roles_for_analysis(manifest, frame)
         edges_map = _custom_edges(cfg, features)
@@ -269,7 +324,7 @@ def feature_analyze(
 
         report = build_report_html(
             title=f"特征分析：{layout.stem}",
-            subtitle=f"risklab-mdl-v2 v{__version__} ｜ method={method} ｜ bins={bins}",
+            subtitle=f"risklab-mdl-v3 v{__version__} ｜ method={method} ｜ bins={bins}",
             out_path=analysis_dir / "index.html",
             sections=sections,
             charts_rel="charts",
@@ -415,7 +470,7 @@ def feature_charts(
             sections.append({"title": "告警", "text": list(warnings)})
         report = build_report_html(
             title=f"特征图表：{layout.stem}",
-            subtitle=f"risklab-mdl-v2 v{__version__}",
+            subtitle=f"risklab-mdl-v3 v{__version__}",
             out_path=analysis_dir / "index.html",
             sections=sections,
             charts_rel="charts",

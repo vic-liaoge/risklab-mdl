@@ -244,13 +244,13 @@ def validate_spec(
     target: Optional[Mapping[str, Any]] = None,
     roles: Optional[Mapping[str, Any]] = None,
     has_split: bool = False,
+    train_mask: Optional[pd.Series] = None,
 ) -> Dict[str, Any]:
     """校验并归一化 ``spec``，返回可执行计划（含逐条已校验的参数）。
 
-    Raises
-    ------
-    SpecError
-        未知列 / 未知策略 / 未知字段 / 非法区间 / 策略与列类型不匹配。
+    有 ``train_mask``（split/split.json 存在）时，mean/median/mode 的填充值
+    **先在 train 行上拟合**再注入 ``entry["value"]`` —— 填充值若在全量上算，
+    val/test 的分布信息会渗入训练特征（特征层数据穿越）。
     """
     plan = normalize_spec(spec)
     if not any(plan[section] for section in SPEC_SECTIONS):
@@ -309,7 +309,45 @@ def validate_spec(
             # 缺失保留为 NaN，是否真的落成独立箱取决于有没有配套的 binning 规格，
             # 因此这条告警在看完分箱段之后再决定（见下方「跨段冲突」）。
             pass
-        checks["missing"].append({"column": column, "strategy": strategy})
+        fit_value: Optional[float] = None
+        if strategy in ("mean", "median", "mode"):
+            # V3：填充值在 train 行上拟合（split 存在时），避免 val/test 分布渗入训练特征
+            if has_split and train_mask is not None:
+                sub = frame.loc[train_mask.reindex(frame.index).fillna(False).astype(bool), column]
+                sub = sub.dropna()
+                if strategy == "mode":
+                    modes = sub.mode()
+                    fit_value = modes.iloc[0] if len(modes) else None
+                elif sub.empty:
+                    fit_value = None
+                else:
+                    fit_value = float(sub.median() if strategy == "median" else sub.mean())
+                if fit_value is None:
+                    raise SpecError(
+                        f"列 {column!r} 在 train 行上无可用取值，无法用 {strategy} 填充",
+                    )
+            else:
+                sub = frame[column].dropna()
+                if strategy == "mode":
+                    modes = sub.mode()
+                    fit_value = modes.iloc[0] if len(modes) else None
+                elif sub.empty:
+                    fit_value = None
+                else:
+                    fit_value = float(sub.median() if strategy == "median" else sub.mean())
+                if fit_value is None:
+                    raise SpecError(
+                        f"列 {column!r} 没有可用取值，无法用 {strategy} 填充",
+                    )
+        # mode 的填充值可能是字符串（类别列最频取值）——不转 float，
+        # 直传；mean/median 由数值列校验保证恒为 float。
+        checks["missing"].append(
+            {
+                "column": column,
+                "strategy": strategy,
+                **({"value": fit_value} if fit_value is not None else {}),
+            }
+        )
 
     # ---------------- ② 编码 ----------------
     for entry in plan["encode"]:
@@ -543,6 +581,16 @@ def _split_spec_from_project(project_dir) -> Optional[Dict[str, Any]]:
     return spec if isinstance(spec, Mapping) else None
 
 
+def _train_rows(
+    frame: pd.DataFrame, train_mask: Optional[pd.Series]
+) -> Optional[pd.DataFrame]:
+    """取 train 子帧；``train_mask`` 为空时返回 None（调用方据此退回全量拟合）。"""
+    if train_mask is None:
+        return None
+    mask = train_mask.reindex(frame.index).fillna(False).astype(bool)
+    return frame.loc[mask]
+
+
 def apply_plan(
     frame: pd.DataFrame,
     plan: Mapping[str, Any],
@@ -560,6 +608,8 @@ def apply_plan(
     )
     warnings: List[str] = list(plan.get("warnings") or [])
     target_column = (target or {}).get("column")
+    train_rows = _train_rows(out, train_mask)
+    train_limited = split_present and train_rows is not None
 
     # ---------------- ① 缺失填充 ----------------
     for entry in plan.get("missing") or []:
@@ -567,10 +617,20 @@ def apply_plan(
         strategy = entry["strategy"]
         before = int(out[column].isna().sum())
         rows_before = int(out.shape[0])
+        if strategy in ("mean", "median", "mode") and entry.get("value") is not None:
+            # V3：填充值已在 validate 阶段按 train 行拟合并注入 entry["value"]
+            # mode 的注入值可能是字符串（类别列最频取值）——不转 float
+            fit_value: Optional[float] = (
+                float(entry["value"]) if strategy in ("mean", "median") else entry["value"]
+            )
+        elif strategy == "sentinel":
+            fit_value = float(entry.get("value", SENTINEL_FILL_VALUE))
+        else:
+            fit_value = None
         fill_spec = FillSpec(
             column=column,
             strategy=strategy,
-            value=float(entry.get("value", SENTINEL_FILL_VALUE)),
+            value=fit_value if fit_value is not None else SENTINEL_FILL_VALUE,
         )
         try:
             out = apply_fill(out, {column: fill_spec})
@@ -580,11 +640,16 @@ def apply_plan(
                 hint="换填充策略（mean/median/mode/as_bin）或检查该列取值域",
             ) from exc
         after = int(out[column].isna().sum()) if column in out.columns else 0
+        if strategy in ("mean", "median", "mode"):
+            fit_scope = "train（split/split.json）" if (split_present and train_mask is not None) else "全量（未划分）"
+        else:
+            fit_scope = "spec 指定值"
         outcome.fill.append(
             {
                 "column": column,
                 "strategy": strategy,
-                "value": float(entry["value"]) if strategy == "sentinel" else None,
+                "value": fit_value,
+                "fit_scope": fit_scope,
                 "missing_before": before,
                 "missing_after": after,
                 "rows_removed": rows_before - int(out.shape[0]),
@@ -597,6 +662,13 @@ def apply_plan(
         elif strategy != "as_bin" and after > 0:
             warnings.append(
                 f"列 {column!r} 填充后仍有 {after} 个缺失（策略 {strategy}）"
+            )
+        if strategy in ("mean", "median", "mode") and not (
+            split_present and train_mask is not None
+        ):
+            warnings.append(
+                f"列 {column!r} 的 {strategy} 填充值在全量数据上拟合："
+                f"val/test 分布信息已渗入训练特征，建议先 dataset_split 再 preprocess_apply"
             )
     outcome.frame = out
 
@@ -611,13 +683,24 @@ def apply_plan(
             outcome.encode.append({"column": column, "strategy": "drop", "output_columns": []})
             continue
         if strategy == "ordinal":
-            mapping = derive_label_mapping(out[column])
+            # V3：映射在 train 行上派生（有 split 时），val/test 出现的新取值
+            # 会被映射成 NaN 并显式告警，而不是借全量清单静默拿到码值
+            if train_limited:
+                mapping = derive_label_mapping(train_rows[column])
+            else:
+                mapping = derive_label_mapping(out[column])
             out = apply_encode(
                 out,
                 {column: EncodeSpec(column=column, strategy="ordinal", mapping=mapping)},
             )
             residual = int(out[column].isna().sum())
-            if residual:
+            if residual and train_limited:
+                warnings.append(
+                    f"列 {column!r} 用 ordinal 编码后仍有 {residual} 个缺失："
+                    f"取值不在 train 清单内（映射按 train 行派生）；"
+                    f"需在 spec.missing 中先填充或确认这些新取值"
+                )
+            elif residual:
                 warnings.append(
                     f"列 {column!r} 用 ordinal 编码后仍有 {residual} 个缺失（编码保留 NaN）："
                     f"需在 spec.missing 中先填充"
@@ -627,23 +710,35 @@ def apply_plan(
                     "column": column,
                     "strategy": "ordinal",
                     "output_columns": [column],
+                    "fit_scope": "train（split/split.json）" if train_limited else "全量（未划分）",
                     "mapping": {str(k): float(v) for k, v in mapping.items()},
                     "missing_preserved": residual,
                 }
             )
             continue
         if strategy == "onehot":
-            values = derive_onehot_values(out[column])
+            if train_limited:
+                values = derive_onehot_values(train_rows[column])
+            else:
+                values = derive_onehot_values(out[column])
             if len(values) > 20:
                 warnings.append(
                     f"列 {column!r} 用 onehot 编码产生 {len(values)} 列（高基数 ⇒ 稀疏共线），"
                     f"建议改用 ordinal/woe"
                 )
-            out = apply_onehot_encode(out, [column], values={column: values})
+            try:
+                out = apply_onehot_encode(out, [column], values={column: values})
+            except DataError as exc:
+                raise SpecError(
+                    f"列 {column!r} onehot 编码失败：{exc.message}",
+                    hint="训练期取值清单不含 val/test 出现的新取值；"
+                    "请先处理取值口径（合并/剔除），或先 dataset_split 再 preprocess_apply",
+                ) from exc
             outcome.encode.append(
                 {
                     "column": column,
                     "strategy": "onehot",
+                    "fit_scope": "train（split/split.json）" if train_limited else "全量（未划分）",
                     "output_columns": [f"{column}_{value}" for value in values],
                     "onehot_values": [str(value) for value in values],
                 }
@@ -658,7 +753,9 @@ def apply_plan(
                 fit_scope = "全量（未划分）"
                 warnings.append(
                     f"列 {column!r} 的 WOE 表在全量数据上拟合（未找到 split/split.json）："
-                    f"坏样本率用到了全部样本，存在标签泄漏风险；划分后需重跑 preprocess_apply"
+                    f"坏样本率用到了全部样本，存在标签泄漏风险；"
+                    f"统计量在全量数据上拟合：val/test 分布信息已渗入训练特征，"
+                    f"建议先 dataset_split 再 preprocess_apply"
                 )
             y_all = pd.Series(
                 (
@@ -706,11 +803,18 @@ def apply_plan(
             upper = entry.get("max")
             fit_scope = "绝对值"
         else:
-            if entry.get("lower_quantile") is not None and bool(valid.any()):
-                lower = float(values[valid].quantile(float(entry["lower_quantile"])))
-            if entry.get("upper_quantile") is not None and bool(valid.any()):
-                upper = float(values[valid].quantile(float(entry["upper_quantile"])))
-            fit_scope = "分位数（按传入数据拟合）"
+            # V3：分位点先在 train 子帧上算，再对全量 clip（避免 val/test 分布渗入训练特征）
+            if train_limited:
+                fit_values = pd.to_numeric(train_rows[column], errors="coerce").dropna()
+            else:
+                fit_values = values[valid].dropna()
+            if entry.get("lower_quantile") is not None and bool(fit_values.any()):
+                lower = float(fit_values.quantile(float(entry["lower_quantile"])))
+            if entry.get("upper_quantile") is not None and bool(fit_values.any()):
+                upper = float(fit_values.quantile(float(entry["upper_quantile"])))
+            fit_scope = (
+                "train（split/split.json）" if train_limited else "全量（未划分）"
+            )
         n_capped = 0
         if bool(valid.any()):
             mask = pd.Series(False, index=out.index)
@@ -888,14 +992,21 @@ def preprocess_apply(
                     if n_train:
                         train_mask = split_result.train_mask.reindex(frame.index).fillna(False)
                         warnings.append(
-                            f"WOE 拟合使用 train 子集（{n_train} 行，"
-                            f"split 指纹 {split_result.fingerprint}）"
+                            f"统计量拟合使用 train 子集（{n_train} 行，"
+                            f"split 指纹 {split_result.fingerprint}）："
+                            f"缺失填充值 / quantile 盖帽分位点 / onehot 取值清单 / "
+                            f"ordinal 映射均只在 train 行上拟合"
                         )
                 except Exception as exc:  # noqa: BLE001 - 划分复算失败不阻断，但显式告警
                     warnings.append(
                         f"split/split.json 无法复算（{type(exc).__name__}: {exc}）："
                         f"WOE 拟合范围退回全量"
                     )
+        elif not split_present:
+            warnings.append(
+                "统计量在全量数据上拟合：val/test 分布信息已渗入训练特征，"
+                "建议先 dataset_split 再 preprocess_apply"
+            )
 
         try:
             plan = validate_spec(
@@ -904,6 +1015,7 @@ def preprocess_apply(
                 target=target,
                 roles=roles,
                 has_split=split_present,
+                train_mask=train_mask,
             )
         except SpecError as exc:
             return result_error(
@@ -1015,6 +1127,11 @@ def preprocess_apply(
             "generated_at": now_iso(),
             "order": list(APPLY_ORDER),
             "target": target,
+            "fit_scope": (
+                "train（split/split.json）"
+                if (split_present and train_mask is not None)
+                else "全量（未划分）"
+            ),
             "rows_in": outcome.rows_in,
             "rows_out": outcome.rows_out,
             "columns_in": outcome.columns_in,

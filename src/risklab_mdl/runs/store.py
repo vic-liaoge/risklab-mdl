@@ -255,8 +255,9 @@ def update_run(
     status: Optional[str] = None,
     metrics_patch: Optional[Mapping[str, Any]] = None,
     paths_patch: Optional[Mapping[str, Any]] = None,
+    stage: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """更新已有 run 的状态/指标摘要（只改传入的字段，不整条重写）。
+    """更新已有 run 的状态/指标摘要/注册表阶段（只改传入的字段，不整条重写）。
 
     ★ 状态只前进（不因重跑评价而回退）
     ---------------------------------
@@ -264,6 +265,13 @@ def update_run(
     **不会**把状态打回 ``evaluated`` —— 否则 manifest 里「已确认的 run」
     会看起来像没确认过，下游报告/闸门都会读错。``evaluated`` 同样不会被
     ``trained``/``tuned`` 覆盖。未知状态值不受此约束（原样写入）。
+
+    ★ E5 注册表阶段（stage）
+    -------------------------
+    ``stage`` 与 ``status`` 是两个维度：``status`` 是「跑到哪一步」，
+    ``stage`` 是「模型生命周期」（experiment → candidate → confirmed → retired）。
+    晋升只能前进（experiment→candidate→confirmed），``retired`` 需显式调用方写入。
+    ``model_score`` / ``model_scorecard`` 只放行 stage ∈ {candidate, confirmed}。
     """
     run_id = validate_run_id(run_id)
 
@@ -287,6 +295,22 @@ def update_run(
                 merged_paths = dict(entry.get("paths") or {})
                 merged_paths.update(dict(paths_patch))
                 entry["paths"] = merged_paths
+            if stage is not None:
+                order = ("experiment", "candidate", "confirmed", "retired")
+                try:
+                    new_rank = order.index(stage)
+                except ValueError:
+                    raise ModelError(
+                        f"未知 run 阶段：{stage!r}（可选：{list(order)}）"
+                    ) from None
+                current = str(entry.get("stage") or "experiment")
+                try:
+                    current_rank = order.index(current)
+                except ValueError:
+                    current_rank = 0
+                if new_rank > current_rank:
+                    entry["stage"] = stage
+                # 否则保留更靠后的阶段（与 status 同口径：不静默降级）
             return
         raise ModelError(
             f"manifest 里没有 run_id={run_id!r} 的记录（runs 目录与 manifest 不一致）。"

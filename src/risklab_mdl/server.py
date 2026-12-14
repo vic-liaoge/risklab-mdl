@@ -42,6 +42,7 @@ from .artifacts import (
     read_manifest,
     write_manifest,
 )
+from .journal import record_call
 from .sdk import McpSdkError, make_server
 from .tools.dataset import (
     dataset_columns as _dataset_columns,
@@ -69,13 +70,18 @@ from .tools.model import (
     model_train as _model_train,
     model_tune as _model_tune,
 )
+from .tools.score import (
+    model_document as _model_document,
+    model_score as _model_score,
+    model_scorecard as _model_scorecard,
+)
 from .tools.artifact import (
     report_build as _report_build,
     run_compare as _run_compare,
     run_list as _run_list,
 )
 
-SERVER_NAME = "risklab-mdl-v2"
+SERVER_NAME = "risklab-mdl-v3"
 
 #: 运行时依赖的 import 名（包名与 import 名不同的在此映射）。
 _DEPS: tuple[tuple[str, str], ...] = (
@@ -232,7 +238,9 @@ def register_tools(mcp: Any) -> Any:
         ),
     )
     def project_init(csv_path: str) -> Dict[str, Any]:
-        return _project_init(csv_path)
+        result = _project_init(csv_path)
+        record_call(result.get("project_dir") or csv_path, tool="project_init", args={"csv_path": csv_path}, result=result.get("status", "error"))
+        return result
 
     @mcp.tool(
         name="dataset_load",
@@ -243,7 +251,9 @@ def register_tools(mcp: Any) -> Any:
         ),
     )
     def dataset_load(csv_path: str) -> Dict[str, Any]:
-        return _dataset_load(csv_path)
+        result = _dataset_load(csv_path)
+        record_call(result.get("project_dir") or csv_path, tool="dataset_load", args={"csv_path": csv_path}, result=result.get("status", "error"))
+        return result
 
     @mcp.tool(
         name="dataset_columns",
@@ -323,7 +333,9 @@ def register_tools(mcp: Any) -> Any:
     def preprocess_apply(
         project_dir: str, spec: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _preprocess_apply(project_dir, spec)
+        result = _preprocess_apply(project_dir, spec)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "preprocess_apply"))
+        return result
 
     @mcp.tool(
         name="dataset_split",
@@ -336,7 +348,9 @@ def register_tools(mcp: Any) -> Any:
     def dataset_split(
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _dataset_split(project_dir, config)
+        result = _dataset_split(project_dir, config)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "dataset_split"))
+        return result
 
     @mcp.tool(
         name="feature_prescreen",
@@ -351,7 +365,9 @@ def register_tools(mcp: Any) -> Any:
     def feature_prescreen(
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _feature_prescreen(project_dir, config)
+        result = _feature_prescreen(project_dir, config)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "feature_prescreen"))
+        return result
 
     @mcp.tool(
         name="feature_refine",
@@ -365,7 +381,9 @@ def register_tools(mcp: Any) -> Any:
     def feature_refine(
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _feature_refine(project_dir, config)
+        result = _feature_refine(project_dir, config)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "feature_refine"))
+        return result
 
     @mcp.tool(
         name="model_catalog",
@@ -392,7 +410,10 @@ def register_tools(mcp: Any) -> Any:
     def model_train(
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _model_train(project_dir, config)
+        result = _model_train(project_dir, config)
+        run_id = result.get("run_id") or (result.get("data") or {}).get("run_id")
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_train", run_id=run_id))
+        return result
 
     @mcp.tool(
         name="model_tune",
@@ -407,7 +428,10 @@ def register_tools(mcp: Any) -> Any:
         config: Optional[Dict[str, Any]] = None,
         mode: str = "preview",
     ) -> Dict[str, Any]:
-        return _model_tune(project_dir, config, mode)
+        result = _model_tune(project_dir, config, mode)
+        run_id = result.get("run_id") or (result.get("data") or {}).get("run_id")
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_tune", run_id=run_id, args={"mode": mode}))
+        return result
 
     @mcp.tool(
         name="model_evaluate",
@@ -422,7 +446,9 @@ def register_tools(mcp: Any) -> Any:
         run_id: Optional[str] = None,
         config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return _model_evaluate(project_dir, run_id, config)
+        result = _model_evaluate(project_dir, run_id, config)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_evaluate", run_id=run_id))
+        return result
 
     @mcp.tool(
         name="run_list",
@@ -456,7 +482,9 @@ def register_tools(mcp: Any) -> Any:
         run_id: Optional[str] = None,
         thresholds: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return _model_confirm(project_dir, run_id, thresholds)
+        result = _model_confirm(project_dir, run_id, thresholds)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_confirm", run_id=run_id))
+        return result
 
     @mcp.tool(
         name="report_build",
@@ -466,7 +494,63 @@ def register_tools(mcp: Any) -> Any:
         ),
     )
     def report_build(project_dir: str) -> Dict[str, Any]:
-        return _report_build(project_dir)
+        result = _report_build(project_dir)
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "report_build"))
+        return result
+
+    @mcp.tool(
+        name="model_document",
+        description=(
+            "模型文档（环节 9 交付物，读 run 产物不重算）：固定 6 sheet"
+            "（概览/分月表现/分箱WOE/分组评估/PSI/特征重要性），落 "
+            "runs/<run_id>/模型文档.xlsx。run_id 缺省取 confirmed_run 或最新 run。"
+        ),
+    )
+    def model_document(
+        project_dir: str,
+        run_id: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        result = _model_document(project_dir, run_id, config)
+        record_call(project_dir, tool="model_document", args={"run_id": run_id}, result=result.get("status", "error"), run_id=run_id)
+        return result
+
+    @mcp.tool(
+        name="model_score",
+        description=(
+            "逐客户打分明细（V3 交付物）：仅对 stage ∈ {candidate, confirmed} 的 run 可用"
+            "（E5 注册表），其余返回 needs_user_input。对外部数据 CSV 出 "
+            "predict_proba + fico_score（多分类另有逐类概率列），落 "
+            "runs/<run_id>/score/打分明细_<时间码>.csv。缺列/训练期未见取值当场报错。"
+        ),
+    )
+    def model_score(
+        project_dir: str,
+        run_id: Optional[str] = None,
+        data_path: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        result = _model_score(project_dir, run_id, data_path, config)
+        record_call(project_dir, tool="model_score", args={"run_id": run_id, "data_path": data_path}, result=result.get("status", "error"), run_id=run_id)
+        return result
+
+    @mcp.tool(
+        name="model_scorecard",
+        description=(
+            "标准评分卡（V3 交付物）：仅对 lr + 全 WOE 编码的 run 可用"
+            "（不满足返回 needs_user_input 并说明缺什么）。由 LR 系数与 WOE 表推导逐特征逐箱分值，"
+            "落 runs/<run_id>/scorecard.xlsx；硬校验逐客户加总分 = fico_score，"
+            "不一致报 scorecard_mismatch。"
+        ),
+    )
+    def model_scorecard(
+        project_dir: str,
+        run_id: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        result = _model_scorecard(project_dir, run_id, config)
+        record_call(project_dir, tool="model_scorecard", args={"run_id": run_id}, result=result.get("status", "error"), run_id=run_id)
+        return result
 
     return mcp
 
@@ -475,6 +559,24 @@ def build_server() -> Any:
     """构造服务器实例并注册工具（供 main / 测试复用）。"""
     mcp = make_server(SERVER_NAME, __version__)
     return register_tools(mcp)
+
+
+def _journal_note(result: Dict[str, Any], project_dir: str, tool: str, *, run_id=None, args=None) -> List[str]:
+    """统一审计接线：``record_call`` 写 journal.jsonl；写失败降级为一条 warning。
+
+    审计是旁路（失败不阻断业务），但**降级必须可见**——「审计没写上」本身
+    就是合规场景要知道的降级事实。
+    """
+    note = record_call(
+        project_dir,
+        tool=tool,
+        args=args,
+        result=result.get("status") or "error",
+        run_id=run_id,
+    )
+    if note is None:
+        return []
+    return [f"调用已记入审计日志 {note.name}"]
 
 
 def main(argv: Optional[List[str]] = None) -> int:

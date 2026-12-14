@@ -68,6 +68,10 @@ STAGES: tuple[str, ...] = (
 #: run 状态机取值。
 RUN_STATUSES: tuple[str, ...] = ("trained", "tuned", "evaluated", "confirmed", "failed")
 
+#: run 注册表阶段（E5：模型生命周期；仅 model_score / model_scorecard 消费）。
+#: ``None``/缺省 = experiment（V3 之前的 run 或未标记）。
+RUN_STAGES: tuple[str, ...] = ("experiment", "candidate", "confirmed", "retired")
+
 #: 任务类型取值。
 TASK_TYPES: tuple[str, ...] = ("binary", "multiclass")
 
@@ -197,6 +201,11 @@ def _problems(manifest: Any) -> List[str]:
         for key in ("metrics", "paths"):
             if key in run and not isinstance(run[key], dict):
                 out.append(f"runs[{idx}].{key} 必须是对象")
+        # E5：注册表阶段（可省略；一旦给出必须是合法取值）
+        if "stage" in run and run["stage"] not in RUN_STAGES:
+            out.append(
+                f"runs[{idx}].stage 必须是 {RUN_STAGES} 之一（或省略该字段）"
+            )
 
     confirmed = manifest.get("confirmed_run")
     if confirmed is not None:

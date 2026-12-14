@@ -63,6 +63,13 @@ class FitOutcome:
     fit_seconds: float
     warnings: List[str] = field(default_factory=list)
     fill_values: Dict[str, float] = field(default_factory=dict)
+    class_weight_applied: Dict[str, Any] = field(default_factory=dict)
+    """类别不平衡权重的实际注入记录（键 = 底层模型参数名，值 = 注入的取值）。
+
+    空 dict = 未注入（调用方没给 ``scale_pos_weight``，或 ``params`` 里已显式
+    给过同名键 —— 显式键优先，不覆盖）。二分类坏率低时由 ``scale_pos_weight``
+    触发：lgb/xgb → ``scale_pos_weight``；dt/lr/gbdt → ``class_weight``。
+    """
 
 
 def fill_for_estimator(
@@ -117,6 +124,7 @@ def fit_model(
     bad_class: Any = None,
     params: Optional[Mapping[str, Any]] = None,
     seed: int = 42,
+    scale_pos_weight: Optional[float] = None,
     num_boost_round: int = DEFAULT_NUM_BOOST_ROUND,
     early_stopping_rounds: int = DEFAULT_EARLY_STOPPING_ROUNDS,
     score_scale: Optional[ScoreScale] = None,
@@ -130,15 +138,85 @@ def fit_model(
     if not feature_list:
         raise ModelError("入模特征为空，无法训练")
 
+    # ---- 类别不平衡权重（scale_pos_weight）注入 ----
+    # 规则与 core.train.TrainConfig 对齐：
+    #   lgb / xgb → params["scale_pos_weight"]（原生参数，直接注入）
+    #   dt / lr / gbdt → params["class_weight"]（sklearn 栈，构造参数）
+    #   params 已显式给同名键 ⇒ **不覆盖**（显式入参优先，注入是兜底不是强制）
+    #
+    # ★ 为什么这两个键要在 build_adapter **之前** 从 params 里摘出来
+    # --------------------------------------------------------------
+    # ``build_adapter`` 内部的 ``merge_params`` 按 catalog 默认参数做白名单，
+    # 而 ``scale_pos_weight`` / ``class_weight`` 是跨栈参数（core 侧 TrainConfig
+    # 契约允许用户在 params 里给，见 core/train.py 的说明），不在任何一格的
+    # 默认参数里 ⇒ 原样传进去会被当成「拼错的参数名」拒绝
+    # （ConfigError → config_invalid），「显式键优先」这条规则就永远走不到。
+    # 摘出来 → 构造适配器 → 训完再合回 adapter.params（落盘口径不变）。
+    incoming_params = dict(params or {})
+    explicit_weight: Dict[str, Any] = {}
+    for key in ("scale_pos_weight", "class_weight"):
+        if key in incoming_params:
+            explicit_weight[key] = incoming_params.pop(key)
     adapter = build_adapter(
         algorithm,
         task,
-        params,
+        incoming_params or None,
         seed=seed,
         num_class=num_class,
         num_boost_round=num_boost_round,
         early_stopping_rounds=early_stopping_rounds,
     )
+    if explicit_weight:
+        adapter.params.update(explicit_weight)
+
+    class_weight_applied: Dict[str, Any] = {}
+    if scale_pos_weight is not None:
+        if scale_pos_weight <= 0:
+            raise ModelError(
+                f"scale_pos_weight 必须 > 0，当前 {scale_pos_weight}。"
+                "非正权重无意义：0 等于丢弃正类，负数会让优化方向反转。"
+            )
+        if task != "binary":
+            warnings.append(
+                f"{algorithm}: scale_pos_weight={scale_pos_weight} 仅对二分类生效，"
+                f"当前 task={task!r}，已忽略（类别不平衡权重不注入）"
+            )
+        elif _family(algorithm) == "sklearn":
+            if algorithm == "gbdt":
+                # sklearn 的 GradientBoostingClassifier **没有** class_weight 入口
+                # （只有 DecisionTreeClassifier / LogisticRegression 有）。
+                # 硬传会在构造时抛裸 TypeError ⇒ 这里如实告警、不注入。
+                warnings.append(
+                    f"{algorithm}: scale_pos_weight={scale_pos_weight} 不生效 —— "
+                    f"sklearn 的 GradientBoostingClassifier 不支持 class_weight 参数"
+                    f"（无类别权重入口），本次训练按无权重口径"
+                )
+            elif "class_weight" not in adapter.params:
+                adapter.params["class_weight"] = "balanced"
+                class_weight_applied["class_weight"] = "balanced"
+                warnings.append(
+                    f"{algorithm}: scale_pos_weight={scale_pos_weight} 已按 sklearn 栈口径"
+                    f"注入 params['class_weight']='balanced'（dt/lr/gbdt 无原生 "
+                    f"scale_pos_weight，以 balanced 类别权重近似等价地抬高低类权重）"
+                )
+            else:
+                warnings.append(
+                    f"{algorithm}: params 已显式给 class_weight={adapter.params['class_weight']!r}，"
+                    f"不覆盖（scale_pos_weight 不生效）"
+                )
+        elif "scale_pos_weight" not in adapter.params:
+            adapter.params["scale_pos_weight"] = scale_pos_weight
+            class_weight_applied["scale_pos_weight"] = scale_pos_weight
+            warnings.append(
+                f"{algorithm}: scale_pos_weight={scale_pos_weight} 已注入 params"
+                f"（二分类类别不平衡权重，抬高低类样本权重）"
+            )
+        else:
+            warnings.append(
+                f"{algorithm}: params 已显式给 scale_pos_weight="
+                f"{adapter.params['scale_pos_weight']!r}，不覆盖（入参 scale_pos_weight 不生效）"
+            )
+    adapter.class_weight_applied = dict(class_weight_applied)
 
     X_train = X_train.loc[:, feature_list]
     use_val = X_val is not None and y_val is not None and len(X_val) > 0
@@ -202,6 +280,7 @@ def fit_model(
         algorithm_family=_family(algorithm),
         preprocess_spec=dict(preprocess_spec or {}),
         label_spec_digest=label_spec_digest,
+        class_weight=dict(class_weight_applied),
         training={"fit_seconds": round(fit_seconds, 3), "n_train": int(len(X_train_filled)),
                   "n_val": int(len(X_val_used)) if X_val_used is not None else 0},
     )
@@ -218,6 +297,7 @@ def fit_model(
         fit_seconds=round(fit_seconds, 3),
         warnings=warnings,
         fill_values=fill_values,
+        class_weight_applied=dict(class_weight_applied),
     )
 
 

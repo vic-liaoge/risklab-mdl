@@ -31,7 +31,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
@@ -108,6 +108,10 @@ class BaseAdapter:
     uses_val_early_stopping: bool = False
     #: 该算法是否原生接受 NaN（``False`` ⇒ 模型层负责填充并告警）。
     native_nan: bool = False
+    #: 类别不平衡权重的实际注入记录（键 = 底层模型参数名，值 = 注入的取值）。
+    #: 空 dict = 未注入（调用方没给 ``scale_pos_weight``，或已显式给过同名键）。
+    #: 由模型层 :func:`risklab_mdl.models.train.fit_model` 写入，随模型包落盘。
+    class_weight_applied: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
         self,

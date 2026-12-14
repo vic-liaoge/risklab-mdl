@@ -10,7 +10,7 @@ import dataclasses
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -43,6 +43,10 @@ TuneOn = Literal["cv", "val", "train"]
 
 
 _ALLOWED_TUNE_ON: frozenset[str] = frozenset({"cv", "val", "train"})
+
+#: 支持类权重注入的算法（键名按算法翻译：lgb/xgb → scale_pos_weight，
+#: dt/lr/gbdt → class_weight）。与 core.train._inject_class_weights 的分支一致。
+_CLASS_WEIGHT_ALGORITHMS: frozenset[str] = frozenset({"lgb", "xgb", "dt", "lr", "gbdt"})
 
 _SPACE_TYPES: frozenset[str] = frozenset(
     {"choice", "uniform", "quniform", "loguniform", "qloguniform", "int"}
@@ -605,8 +609,46 @@ class TuningConfig:
     fixed_params: Mapping[str, Any] = field(default_factory=dict)
     """不参与搜索的固定参数（如 ``objective="binary"``、``metric="auc"``）。"""
 
+    class_weight: Optional[Mapping[str, Any]] = None
+    """类别不平衡权重（二分类，信贷坏率低时使用）。
+
+    ★ 透传规则（与 core.train 的 ``scale_pos_weight`` 同口径）
+    ---------------------------------------------------------
+    调参**每 trial** 都注入同样规则（``_HyperoptObjective`` 里拼进 trial 参数）：
+    - ``lgb`` / ``xgb`` → ``params["scale_pos_weight"]``（值为本字段数值原样透传）
+    - ``dt`` / ``lr`` / ``gbdt``（sklearn 栈）→ ``params["class_weight"]``
+      （值为本字段原样透传：``"balanced"`` / ``{0: w0, 1: w1}`` / 数值）
+
+    ``None``（默认）＝不注入。trial 参数里**已显式给同名键**时不覆盖（调用方优先）。
+
+    ★ 目标函数口径
+    --------------
+    开启类权重后 KS/AUC 等指标**仍按同一公式计算**，目标函数权重口径不变；
+    但**概率含义改变**（分数不再是类别先验无偏的估计）——
+    调参选出的参数是按「加权后的区分度」排序的，报表须如实呈现。
+    """
+
+    algorithm: str = "lgb"
+    """trial 实际训练的算法（决定 ``class_weight`` 翻译成哪个原生键）。
+
+    ★ 为什么需要它
+    --------------
+    tuning 层**不知道** trial 会训练哪个算法（``trial_fn`` 由调用方注入），
+    而类权重键名因算法而异（lgb/xgb → ``scale_pos_weight``；
+    dt/lr/gbdt → ``class_weight``）。没有算法名就无法按规则翻译，
+    只能猜 —— 猜错等于把 sklearn 不认的键塞进 estimator（TypeError）
+    或把树模型不认的键塞进 LGB（同样 TypeError）。
+    调用方（tools 层）构造 TuningConfig 时必须传实际算法。
+    """
+
     def __post_init__(self) -> None:
         validate_tune_on(self.tune_on)
+        if self.algorithm not in _CLASS_WEIGHT_ALGORITHMS:
+            raise ConfigError(
+                f"algorithm={self.algorithm!r} 非法（调参侧仅支持 "
+                f"{sorted(_CLASS_WEIGHT_ALGORITHMS)}）—— 类权重键名按算法翻译，"
+                f"未知算法无法确定注入哪个键。"
+            )
         if self.n_iters < 1:
             raise ConfigError(f"n_iters 至少为 1，当前 {self.n_iters}")
         if self.n_splits < 2 and self.tune_on == "cv":
@@ -622,6 +664,7 @@ class TuningConfig:
             )
         if self.gap_threshold < 0:
             raise ConfigError(f"gap_threshold 不允许为负，当前 {self.gap_threshold}")
+        _validate_class_weight(self.class_weight)
 
     def derive(self, **overrides: Any) -> "TuningConfig":
         return replace_cfg(self, **overrides)
@@ -641,6 +684,27 @@ def validate_tune_on(value: str) -> None:
             f"若确实需要外样本参与，请用 external_eval 做**事后**对比，"
             f"而不是让它参与参数选择。"
         )
+
+
+def _validate_class_weight(value: Any) -> None:
+    """校验 ``class_weight`` 字段：``None`` 合法；数值必须 > 0；其余形态原样透传。
+
+    ★ 为什么在这里校验而不是等训练时
+    ------------------------------
+    调参每 trial 都注入 —— 非法值若留到 trial 里才炸，
+    优化器会把它当成「这片区域训练失败」继续搜，浪费预算且报错不可见。
+    """
+    if value is None:
+        return
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value <= 0:
+            raise ConfigError(
+                f"class_weight 数值必须 > 0，当前 {value}。"
+                "非正权重无意义：0 等于丢弃正类，负数会让优化方向反转。"
+            )
+        return
+    # 其余形态（"balanced" / {0: w0, 1: w1}）交给算法侧校验，此处不猜业务
+    return
 
 
 def replace_cfg(cfg: TuningConfig, **overrides: Any) -> TuningConfig:
@@ -831,6 +895,17 @@ def tune_model(cfg: TuningConfig, trial_fn: TrialFn) -> TuningResult:
     本函数返回的 ``best_target`` 是**原始目标值**（越大越好）。
     内部传给 ``hyperopt.fmin`` 时取负（``hyperopt`` 只做最小化）。
     轨迹表里记录的也是原始值 —— 报表里「目标值越大越好」符合直觉。
+
+    ★ 类权重与目标函数口径
+    ----------------------
+    ``cfg.class_weight`` 开启后，**每个 trial** 都按同样规则注入
+    （lgb/xgb → ``scale_pos_weight``；dt/lr/gbdt → ``class_weight``，
+    trial 参数已显式给同名键时不覆盖）。
+
+    此时目标函数**口径不变** —— KS/AUC 仍按同一公式计算、权重照常生效；
+    但**概率含义改变**：分数不再是类别先验无偏的估计，
+    「KS=0.35」对应的分数分布与无权重训练不同。
+    报表与结论须按加权口径解读，不能与无权重 run 直接比大小。
     """
     if cfg.engine != "hyperopt":
         raise ConfigError(
@@ -1245,6 +1320,7 @@ class _HyperoptObjective:
             restored, self._cfg.space, context=f"第 {len(self.records) + 1} 次采样"
         )
         params = _assemble(self._cfg.fixed_params, restored)
+        _apply_class_weight(self._cfg, params)
         index = len(self.records) + 1
         trial = _run_one(params, index, self._cfg, self._trial_fn)
         self.records.append(trial)
@@ -1257,3 +1333,39 @@ class _HyperoptObjective:
             self._consecutive = 0
 
         return -trial.target if not np.isnan(trial.target) else 1e6
+
+
+def _apply_class_weight(cfg: TuningConfig, params: dict[str, Any]) -> None:
+    """把 ``class_weight`` 字段按算法翻译成该算法的原生类权重参数（每 trial 注入）。
+
+    ★ 调用方优先
+    ------------
+    trial 参数里**已显式给同名键**时不覆盖 —— 显式传参的调用方知道
+    自己在做什么，配置级开关不应静默改写它。
+
+    ★ 注入的键与值记入 trial 参数
+    ---------------------------
+    类权重会**改变概率含义**（同样的 KS/AUC，分数不再是无偏概率），
+    trials 轨迹里必须可见，否则「KS=0.35」会被按无权重口径解读。
+
+    ★ 键名按 ``cfg.algorithm`` 翻译（与 core.train._inject_class_weights 同口径）
+    --------------------------------------------------------------------
+    lgb / xgb → ``scale_pos_weight``；dt / lr / gbdt → ``class_weight``。
+    翻译规则**收口在算法分支**这一处，tuning 与训练两侧不会各写一份漂移。
+    """
+    cw = cfg.class_weight
+    if cw is None:
+        return
+
+    algo = cfg.algorithm
+    if algo in ("lgb", "xgb"):
+        key = "scale_pos_weight"
+    elif algo in ("dt", "lr", "gbdt"):
+        key = "class_weight"
+    else:  # __post_init__ 已挡，此处为防御性兜底
+        raise ConfigError(
+            f"算法 {algo!r} 不支持类别不平衡权重注入"
+            f"（仅 lgb / xgb / dt / lr / gbdt）。"
+        )
+    if key not in params:
+        params[key] = cw

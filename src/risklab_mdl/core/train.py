@@ -67,6 +67,19 @@ class TrainConfig:
     score_scale: ScoreScale = field(default_factory=ScoreScale)
     seed: int = 42
     categorical_features: tuple = ()
+    scale_pos_weight: float | None = None
+    """类别不平衡权重（二分类，信贷坏率低时使用）。
+
+    ★ 生效规则（按算法分支，``params`` 已显式给同名键时**不覆盖**）
+    ------------------------------------------------------------------
+    - ``lgb`` / ``xgb`` → ``params["scale_pos_weight"]``（原生参数，直接注入）
+    - ``dt`` / ``lr`` / ``gbdt``（sklearn 栈）→ ``params["class_weight"]``，
+      值为 ``"balanced"`` 或 ``{0: w0, 1: w1}``。
+
+    ★ 数值校验
+    ----------
+    必须 **> 0** —— 非正权重无意义（0 等于丢弃正类，负数会让优化方向反转）。
+    """
 
     def __post_init__(self) -> None:
         if self.algorithm not in SUPPORTED_ALGORITHMS:
@@ -93,6 +106,11 @@ class TrainConfig:
                 "启用早停必须提供 early_stopping_rounds。"
                 "若无验证集，请把 use_val_for_early_stopping 设为 False。"
             )
+        if self.scale_pos_weight is not None and self.scale_pos_weight <= 0:
+            raise ConfigError(
+                f"scale_pos_weight 必须 > 0，当前 {self.scale_pos_weight}。"
+                "非正权重无意义：0 等于丢弃正类，负数会让优化方向反转。"
+            )
 
 
 @dataclass
@@ -105,6 +123,8 @@ class TrainOutcome:
     n_val: int
     best_iteration: int | None
     feature_importance: pd.DataFrame | None = None
+    warnings: list[str] = field(default_factory=list)
+    """训练过程中的可见提示（如类别不平衡权重的实际注入键/值）。"""
 
     def as_context(self) -> dict:
         return {
@@ -160,6 +180,7 @@ def build_train_config(
     score_scale: ScoreScale | None = None,
     seed: int = 42,
     categorical_features: Sequence[str] = (),
+    scale_pos_weight: float | None = None,
 ) -> TrainConfig:
     """由调参产出拼装训练配置。
 
@@ -168,6 +189,11 @@ def build_train_config(
     ``fixed_params``（不参与搜索的）与 ``best_params``（搜索产出的）在这里
     合并。训练流程内部**不再做任何参数拼装** —— 两处分别拼装正是
     「调参用的参数 ≠ 训练用的参数」这类问题的根源。
+
+    ★ ``scale_pos_weight`` 不进 ``params`` 合并
+    -----------------------------------------
+    它是**配置级开关**（按算法翻译成不同键名），不是搜索空间里的超参：
+    显式 ``params`` 里已有同名键时**不覆盖**（调用方优先）。
     """
     merged: dict = dict(fixed_params or {})
     merged.update(dict(best_params or {}))
@@ -182,6 +208,7 @@ def build_train_config(
         score_scale=score_scale or ScoreScale(),
         seed=seed,
         categorical_features=tuple(categorical_features),
+        scale_pos_weight=scale_pos_weight,
     )
 
 
@@ -239,9 +266,11 @@ def train_model(
                 "而这个失效在训练报表里完全看不出来。"
             )
 
+    warnings: list[str] = []
     params = dict(cfg.params)
     params["random_state"] = cfg.seed
     params.pop("num_boost_round", None)      # 轮数不是 LGB 的 params
+    _inject_class_weights(cfg, params, warnings)
 
     cats = [c for c in cfg.categorical_features if c in set(features)] or None
     train_data = lgb.Dataset(train[list(features)], y_train, categorical_feature=cats)
@@ -312,6 +341,58 @@ def train_model(
         n_val=int(len(val)) if val is not None else 0,
         best_iteration=best_iter,
         feature_importance=_importance_frame(model, list(features)),
+        warnings=warnings,
+    )
+
+
+def _inject_class_weights(
+    cfg: TrainConfig, params: dict, warnings: list[str]
+) -> None:
+    """按算法把 ``scale_pos_weight`` 翻译成该算法的原生类权重参数。
+
+    ★ 调用方优先
+    ------------
+    ``params`` 里**已显式给同名键**时不覆盖 ——
+    显式传参的调用方知道自己在做什么（如 wanted 比例决定的显式权重），
+    配置级开关不应静默改写它。
+
+    ★ 注入的键与值记入 warnings
+    ---------------------------
+    类权重会**改变概率含义**（同样的 KS/AUC，分数不再是无偏概率），
+    报表里必须可见，否则「概率 0.1」会被按无权重口径解读。
+    """
+    spw = cfg.scale_pos_weight
+    if spw is None:
+        return
+
+    algo = cfg.algorithm
+    if algo in ("lgb", "xgb"):
+        key = "scale_pos_weight"
+        if key not in params:
+            params[key] = spw
+            warnings.append(
+                f"类别不平衡：{algo} 注入 params[{key!r}] = {spw}"
+                f"（params 未显式提供同名键；调用方显式提供时不覆盖）。"
+                f"注意：类权重改变概率含义，同样的 KS/AUC 不再对应无偏概率。"
+            )
+        return
+
+    if algo in ("dt", "lr", "gbdt"):
+        key = "class_weight"
+        if key not in params:
+            params[key] = "balanced"
+            warnings.append(
+                f"类别不平衡：{algo}（sklearn 栈）注入 params[{key!r}] = 'balanced'"
+                f"（由 scale_pos_weight={spw} 翻译而来；sklearn 只接受 'balanced' "
+                f"或 {{0: w0, 1: w1}} 显式映射，无法逐值透传 scale_pos_weight）。"
+                f"如需精确权重，请显式传 params['class_weight'] = {{0: w0, 1: w1}}。"
+                f"注意：类权重改变概率含义，同样的 KS/AUC 不再对应无偏概率。"
+            )
+        return
+
+    raise ConfigError(
+        f"算法 {algo!r} 不支持类别不平衡权重注入"
+        f"（仅 lgb / xgb / dt / lr / gbdt）。"
     )
 
 

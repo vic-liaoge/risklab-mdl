@@ -47,4 +47,3 @@ python -m pytest -q tests/test_server_smoke.py -k beginner
 ~~~
 
 该测试会启动真实 MCP stdio 服务，使用合成数据从 CSV 导入走到报告。不代表真实信贷数据能直接投入生产。
-

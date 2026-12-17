@@ -450,6 +450,8 @@ run_id / 算法 / val KS / val AUC / PSI / 状态 / 是否已确认。
 `artifacts` 写 `reports/run_compare.csv`。注意：**主指标 KS 取自 val 优先**，
 不要拿 train KS 当比较依据（宽表上 train KS 常接近 1）。
 
+历史评价：`model_evaluate` 返回 `data.evaluation_id`，完整指标保存到 `runs/<run_id>/evaluation_history/<evaluation_id>.json`，首次写前保留 `initial_metrics.json`。`metrics.json` 与 `evaluation/` 仍是最新兼容视图。训练时记录数据及成员摘要，新评估若与原输入不符会被阻断；没有历史摘要的旧 run 重算明确标记为未验证。
+
 <!-- tool: model_confirm -->
 ### model_confirm —— 确认闸门（环节 9 收尾）
 

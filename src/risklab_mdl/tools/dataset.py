@@ -35,6 +35,7 @@ from ..artifacts.manifest import (
     update_manifest,
 )
 from ..charts import ChartRenderer, build_report_html
+from ..data.identity import check_source_identity
 from ..data.loader import (
     ROLE_CONFIRM_WARNING,
     column_infos,
@@ -75,6 +76,23 @@ def _write_json(obj: Any, path: Path) -> Path:
 # --------------------------------------------------------------------------- #
 # 1. project_init
 # --------------------------------------------------------------------------- #
+def _pin_source(layout, csv_path: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    path = layout.csv_path or csv_path
+    project = manifest.get("project") or {}
+    digest = check_source_identity(project, path)
+    if project.get("source_sha256") or manifest.get("runs") or manifest.get("confirmed_run"):
+        return manifest
+
+    def pin(doc: Dict[str, Any]) -> None:
+        current = doc.setdefault("project", {})
+        if current.get("source_sha256") and current["source_sha256"] != digest:
+            check_source_identity(current, path)
+        elif not doc.get("runs") and not doc.get("confirmed_run"):
+            current.setdefault("source_sha256", digest)
+
+    return update_manifest(layout.project_dir, pin)
+
+
 def project_init(csv_path: str) -> Dict[str, Any]:
     """由 CSV 路径建/复用 ``mdl-<stem>/`` 与 manifest。"""
     try:
@@ -83,6 +101,7 @@ def project_init(csv_path: str) -> Dict[str, Any]:
         manifest_existed = (target_dir / "manifest.json").is_file()
         layout = open_project(csv_path)
         manifest = ensure_manifest(layout.project_dir, layout.csv_path or csv_path)
+        manifest = _pin_source(layout, csv_path, manifest)
         warnings: List[str] = []
         if dir_existed:
             warnings.append(f"项目目录已存在，复用而不覆盖：{layout.project_dir}")
@@ -115,7 +134,8 @@ def dataset_load(csv_path: str) -> Dict[str, Any]:
         layout = open_project(csv_path)
         # dataset_load 也能从零起项目（契约 §3.1：入参是 csv_path，出参带 project_dir），
         # 因此这里补 ensure_manifest —— 否则「没先调 project_init」会变成 manifest_not_found。
-        ensure_manifest(layout.project_dir, layout.csv_path or csv_path)
+        manifest = ensure_manifest(layout.project_dir, layout.csv_path or csv_path)
+        _pin_source(layout, csv_path, manifest)
         read = read_csv_auto(layout.csv_path or csv_path)
         frame = read.frame
         roles, reasons = infer_roles(frame)

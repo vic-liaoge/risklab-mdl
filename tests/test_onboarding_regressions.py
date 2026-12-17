@@ -1,4 +1,5 @@
 """Regression examples for beginner CSV modeling (synthetic input only)."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -11,13 +12,13 @@ from risklab_mdl.artifacts.manifest import read_manifest
 from risklab_mdl.data.profile import compute_profile
 from risklab_mdl.core.utils import label_matches_key
 from risklab_mdl.core.package import load_package, save_package
-from risklab_mdl.tools.model import model_train, model_confirm
+from risklab_mdl.tools.model import model_train, model_confirm, model_evaluate
 from risklab_mdl.tools.score import model_score
 from risklab_mdl.models.data import load_model_frame
 from risklab_mdl.models.labels import encode_labels
 from risklab_mdl.tools.feature import feature_analyze
 from risklab_mdl.tools.split import dataset_split
-from risklab_mdl.tools.dataset import project_init
+from risklab_mdl.tools.dataset import dataset_load, project_init
 
 TARGET = {"column": "y", "task": "binary", "labels": {"1": "bad", "0": "good"}}
 
@@ -149,3 +150,63 @@ def test_confirm_uses_exact_subset_and_never_train_fallback(tmp_path):
     result = model_score(str(root), rid, str(csv))
     assert result["error"]["code"] == "raw_score_unverified", result
     assert not (run / "score").exists()
+
+
+def test_reevaluation_keeps_original_and_rejects_new_split_or_data(tmp_path):
+    csv, data, root = make_split(tmp_path)
+    trained = model_train(root, {"algorithm": "lr", "features": ["x"], "target": TARGET})
+    assert trained["status"] == "ok", trained
+    rid = trained["data"]["run_id"]
+    directory = Path(root) / "runs" / rid
+    metrics = directory / "metrics.json"
+    initial = metrics.read_bytes()
+    conf = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    assert len(conf["input_identity"]["subset_sha256"]["train"]) == 64
+    assert read_manifest(root)["project"]["source_sha256"] == hashlib.sha256(csv.read_bytes()).hexdigest()
+
+    first = model_evaluate(root, rid)
+    second = model_evaluate(root, rid)
+    assert first["status"] == second["status"] == "ok", (first, second)
+    history = directory / "evaluation_history"
+    assert (history / "initial_metrics.json").read_bytes() == initial
+    ids = [r["data"]["evaluation_id"] for r in (first, second)]
+    assert len(set(ids)) == 2
+    for eval_id in ids:
+        doc = json.loads((history / f"{eval_id}.json").read_text(encoding="utf-8"))
+        assert doc["input_identity_verified"] and doc["sample_sizes"]["train"] == 100
+    previous = metrics.read_bytes()
+
+    split = dataset_split(root, {"mode": "random", "ratios": [0.6, 0.2, 0.2], "seed": 75})
+    assert split["status"] == "ok", split
+    rejected = model_evaluate(root, rid)
+    assert rejected["error"]["code"] == "evaluation_inputs_changed", rejected
+    assert metrics.read_bytes() == previous
+    confirmation = model_confirm(root, rid, {"ks_min": 0.0, "ks_source": "test"})
+    assert confirmation["error"]["code"] == "evaluation_inputs_changed", confirmation
+    assert len(list(history.glob("*.json"))) == 3
+
+    data["y"] = 1 - data["y"]
+    data.to_csv(csv, index=False)
+    saved = (Path(root) / "manifest.json").read_bytes()
+    for action in (project_init, dataset_load):
+        response = action(str(csv))
+        assert response["error"]["code"] == "dataset_identity_changed", response
+    reevaluate = model_evaluate(root, rid)
+    assert reevaluate["error"]["code"] == "dataset_identity_changed", reevaluate
+    assert (Path(root) / "manifest.json").read_bytes() == saved
+    assert metrics.read_bytes() == previous
+
+
+def test_evaluation_replays_inline_training_preprocess(tmp_path):
+    _csv, _data, root = make_split(tmp_path)
+    trained = model_train(root, {
+        "algorithm": "lr", "features": ["x", "category"], "target": TARGET,
+        "preprocess": {"encode": {"category": "woe"}},
+    })
+    assert trained["status"] == "ok", trained
+    rid = trained["data"]["run_id"]
+    result = model_evaluate(root, rid)
+    assert result["status"] == "ok", result
+    assert result["data"]["sample_sizes"]["train"] == 100
+    evaluation = Path(root) / "runs" / rid / "evaluation_history" / f"{result['data']['evaluation_id']}.json"
+    assert json.loads(evaluation.read_text(encoding="utf-8"))["input_identity_verified"]

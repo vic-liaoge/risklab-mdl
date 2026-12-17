@@ -21,7 +21,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -42,6 +45,7 @@ from ..core.tuning import (
     validate_tune_on,
     weights_from_metrics,
 )
+from ..data.identity import check_source_identity
 from ..data.loader import (
     normalize_target,
     read_csv_auto,
@@ -70,7 +74,7 @@ from ..models.train import (
     FitOutcome,
     fit_model,
 )
-from ..platform.fs import atomic_write_json, atomic_write_text
+from ..platform.fs import atomic_write_json, atomic_write_text, file_lock
 from ..runs import (
     read_run,
     load_run_package,
@@ -225,6 +229,27 @@ class _Prepared:
         return {name: int(mask.sum()) for name, mask in self.masks.items()}
 
 
+def _input_identity(prepared: _Prepared) -> Dict[str, Any]:
+    """Pin the model frame, exact ordered membership, and target definition."""
+    frame = prepared.frame
+    schema = [(str(name), str(dtype)) for name, dtype in frame.dtypes.items()]
+    digest = hashlib.sha256()
+    digest.update(json.dumps(schema, ensure_ascii=False).encode("utf-8"))
+    digest.update(pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype="<u8").tobytes())
+    masks = {
+        name: hashlib.sha256(mask.to_numpy(dtype=np.bool_).tobytes()).hexdigest()
+        for name, mask in sorted(prepared.masks.items())
+    }
+    return {
+        "schema": "risklab-mdl.run-input/1",
+        "model_frame_sha256": digest.hexdigest(),
+        "subset_sha256": masks,
+        "target": prepared.target,
+        "split_fingerprint": prepared.split_info.get("fingerprint"),
+        "data_source": prepared.model_frame.source,
+    }
+
+
 def _prepare(
     project_dir: str, cfg: Mapping[str, Any], *, require_algorithm: bool = True
 ) -> Tuple[Optional[_Prepared], Optional[Dict[str, Any]]]:
@@ -232,6 +257,9 @@ def _prepare(
     layout = resolve_project(project_dir)
     manifest = read_manifest(layout.project_dir)
     target = _target_of(manifest, cfg)
+    source = _csv_path(layout, manifest)
+    if source is not None and (manifest.get("project") or {}).get("source_sha256"):
+        check_source_identity(manifest["project"], source)
     if target is None:
         return None, _needs_target_payload(
             layout, manifest, "尚未确认目标字段（config.target.column）"
@@ -637,6 +665,7 @@ def model_train(
             "bad_class": prepared.encoding.bad_class,
             "sample_sizes": prepared.counts(),
             "input_config": to_jsonable(cfg),
+            "input_identity": _input_identity(prepared),
         }
         run = write_run(
             prepared.layout,
@@ -882,6 +911,7 @@ def model_tune(
             "bad_class": prepared.encoding.bad_class,
             "sample_sizes": prepared.counts(),
             "input_config": to_jsonable(cfg),
+            "input_identity": _input_identity(prepared),
             "tuning": {
                 "mode": "execute",
                 "tune_on": "val",
@@ -1012,7 +1042,13 @@ def _rebuild_for_run(layout, manifest: Mapping[str, Any], run: Mapping[str, Any]
     if not target or not target.get("column"):
         raise ConfigError("run 的 config.json 里没有目标列信息，无法重算评价指标")
     package = load_run_package(layout, run["run_id"])
-    model_frame = load_model_frame(layout, manifest, cfg)
+    source = _csv_path(layout, manifest)
+    if source is not None and (manifest.get("project") or {}).get("source_sha256"):
+        check_source_identity(manifest["project"], source)
+    # Restore preprocessing and target from training, not from the latest turn.
+    fitted = config.get("input_config") or {}
+    replay_cfg = {**cfg, "target": target, "preprocess": fitted.get("preprocess")}
+    model_frame = load_model_frame(layout, manifest, replay_cfg)
     frame = model_frame.frame
     if target["column"] not in frame.columns:
         raise ConfigError(
@@ -1158,7 +1194,17 @@ def _evaluate_run(
         return None, error
     assert run is not None
     prepared, package = _rebuild_for_run(layout, manifest, run, cfg)
+    expected = (run.get("config") or {}).get("input_identity")
+    current = _input_identity(prepared)
+    if expected and current != expected:
+        return None, result_error(
+            "evaluation_inputs_changed",
+            "数据、训练变换或划分成员与原 run 不一致，已保留原评价。",
+            "恢复原数据和划分后再评价；新版数据请另建项目或训练新 run。",
+        )
     warnings = list(prepared.warnings)
+    if not expected:
+        warnings.append("历史 run 未记录输入身份，本次只保留为未验证的重算，不能证明同口径。")
 
     subsets: Dict[str, Tuple[Any, Any]] = {}
     for name in SUBSET_NAMES:
@@ -1301,7 +1347,24 @@ def _evaluate_run(
             "bad_index": int(prepared.encoding.bad_index),
             "label_scheme": "y_bin = (y == bad_index)，1=坏 / 0=好",
         }
-    atomic_write_json(files.metrics_path, to_jsonable(metrics_doc))
+    eval_id = uuid.uuid4().hex
+    metrics_doc["evaluation_id"] = eval_id
+    metrics_doc["input_identity_verified"] = bool(expected)
+    metrics_doc["input_identity"] = current
+    metrics_doc["evaluation_options"] = {
+        "time_column": time_column,
+        "psi_base_months": cfg.get("psi_base_months"),
+    }
+    history = files.run_dir / "evaluation_history"
+    history.mkdir(parents=True, exist_ok=True)
+    initial = history / "initial_metrics.json"
+    # Serialise publication of the compatibility metrics and preserve the original first.
+    with file_lock(history / ".history.lock", timeout=5):
+        if not initial.exists() and files.metrics_path.is_file():
+            atomic_write_text(initial, files.metrics_path.read_text(encoding="utf-8"))
+        revision = history / f"{eval_id}.json"
+        atomic_write_json(revision, to_jsonable(metrics_doc))
+        atomic_write_json(files.metrics_path, to_jsonable(metrics_doc))
     update_run(
         layout,
         run_id,
@@ -1311,7 +1374,7 @@ def _evaluate_run(
         # E5：评价通过 ⇒ 晋升 candidate（可对外出分）
         stage="candidate",
     )
-    artifacts = [layout.rel(files.metrics_path)] + [layout.rel(p) for p in written]
+    artifacts = [layout.rel(files.metrics_path), layout.rel(revision)] + [layout.rel(p) for p in written]
     artifacts += [layout.rel(p) for p in chart_paths]
     return (
         {
@@ -1330,6 +1393,7 @@ def _evaluate_run(
             "warnings": warnings,
             "artifacts": artifacts,
             "metrics_document": metrics_doc,
+            "evaluation_id": eval_id,
         },
         None,
     )
@@ -1424,6 +1488,9 @@ def model_confirm(
             return error
         assert run is not None
         rid = run["run_id"]
+        source = _csv_path(layout, manifest)
+        if source is not None and (manifest.get("project") or {}).get("source_sha256"):
+            check_source_identity(manifest["project"], source)
         metrics_doc = run.get("metrics")
         warnings: List[str] = []
         artifacts: List[str] = []
@@ -1446,6 +1513,16 @@ def model_confirm(
                 "确认前已自动重算评价指标（原 metrics.json 缺少 PSI 结果）—— "
                 "PSI 结果是闸门的一部分，不能跳过"
             )
+
+        if not need_eval:
+            expected = (run.get("config") or {}).get("input_identity")
+            if expected:
+                current, _package = _rebuild_for_run(layout, manifest, run, {})
+                if _input_identity(current) != expected:
+                    return result_error(
+                        "evaluation_inputs_changed", "当前数据或划分不再匹配原评价，未确认模型。",
+                        "请恢复原数据和划分，或为当前数据训练新 run。",
+                    )
 
         ks_source = th["ks_source"]
         measured = (metrics_doc or {}).get(ks_source) or {}
@@ -1565,6 +1642,7 @@ def model_confirm(
             "algorithm": data["algorithm"],
             "task": data["task"],
             "thresholds": th,
+            "evaluation_id": (metrics_doc or {}).get("evaluation_id"),
             "evaluation_basis": data["evaluation_basis"],
             "independent_validation_verified": False,
             "metrics": {

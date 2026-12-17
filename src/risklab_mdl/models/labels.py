@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 
 from ..core.errors import DataError
-from ..core.utils import same_label
+from ..core.utils import label_matches_key, same_label
 
 __all__ = [
     "BAD_TOKEN",
@@ -104,7 +104,8 @@ def resolve_bad_class(
     explicit = [
         c
         for c in classes
-        if tokens.get(str(c), "").strip().lower() in BAD_TOKENS
+        if any(label_matches_key(c, key) and name.strip().lower() in BAD_TOKENS
+               for key, name in tokens.items())
     ]
     if len(explicit) > 1:
         raise DataError(
@@ -116,7 +117,7 @@ def resolve_bad_class(
         return explicit[0]
     if task == "binary":
         for candidate in classes:
-            if str(candidate).strip() == "1":
+            if label_matches_key(candidate, "1") or str(candidate).strip() == "1":
                 return candidate
         return classes[-1] if len(classes) >= 2 else classes[0]
     return classes[-1]

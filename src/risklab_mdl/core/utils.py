@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import re
+from decimal import Decimal
+
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -61,6 +64,24 @@ def same_value_rate(series: pd.Series) -> float:
         return 0.0
     counts = non_null.value_counts(dropna=True)
     return safe_ratio(float(counts.iloc[0]), float(len(non_null)))
+
+
+def label_matches_key(value: Any, key: str) -> bool:
+    """Match textual configuration to observed labels without merging text codes.
+
+    A CSV column with missing values can promote numeric 1 to 1.0. Only
+    observed numeric values allow this equivalence; "01" and "1" remain
+    distinct text categories, and a padded key never aliases a number.
+    """
+    if str(value) == key:
+        return True
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        return False
+    if not re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?", key):
+        return False
+    return Decimal(str(value)) == Decimal(key)
 
 
 def same_label(left: Any, right: Any) -> bool:

@@ -42,7 +42,7 @@ import pandas as pd
 from ..artifacts.manifest import ManifestError
 from ..core.errors import ConfigError, DataError
 from ..core.split import SplitSpec, split_frame
-from ..data.loader import infer_roles, is_numeric_series, read_csv_auto
+from ..data.loader import infer_roles, is_numeric_series, normalize_target, read_csv_auto
 from ..platform.fs import read_json
 
 __all__ = [
@@ -90,7 +90,7 @@ def load_model_frame(
     """按模块说明的 ①→④ 优先级取数。"""
     cfg = dict(config or {})
     warnings: List[str] = []
-    target = (manifest.get("project") or {}).get("target")
+    target = normalize_target(cfg.get("target")) if cfg.get("target") is not None else (manifest.get("project") or {}).get("target")
     target_column = (target or {}).get("column") if isinstance(target, Mapping) else None
 
     # ---------- ① / ② 预处理产物 ----------
@@ -123,10 +123,20 @@ def load_model_frame(
     roles = _roles(manifest, frame)
     spec = cfg.get("preprocess")
     if spec:
+        split_doc = _split_doc(layout)
+        train_mask = None
+        if (layout.subdir("split") / "split.json").exists():
+            if not split_doc or not isinstance(split_doc.get("spec"), Mapping) or not split_doc["spec"]:
+                raise ConfigError("已存样本划分无法读取，请先重新执行 dataset_split")
+            split_spec = SplitSpec.from_config(_normalize_legacy_spec(split_doc["spec"]))
+            result = split_frame(frame, split_spec, target=target_column)
+            train_mask = result.train_mask
+            if not train_mask.any():
+                raise ConfigError("已存样本划分的训练集为空，请先重新执行 dataset_split")
         try:
             frame, spec_warnings = _apply_preprocess(
                 frame, spec, target=target, roles=roles,
-                has_split=_split_doc(layout) is not None,
+                train_mask=train_mask,
             )
         except ConfigError as exc:
             raise ConfigError(
@@ -191,13 +201,14 @@ def _apply_preprocess(
     *,
     target: Any,
     roles: Mapping[str, Any],
-    has_split: bool,
+    train_mask: Optional[pd.Series],
 ) -> Tuple[pd.DataFrame, List[str]]:
     """用预处理层的 ``validate_spec`` + ``apply_plan`` 在内存里执行预处理规格。"""
     from ..preprocess.apply import apply_plan, validate_spec
 
-    plan = validate_spec(spec, frame, target=target, roles=roles, has_split=has_split)
-    outcome = apply_plan(frame, plan, target=target, split_present=has_split)
+    has_split = train_mask is not None
+    plan = validate_spec(spec, frame, target=target, roles=roles, has_split=has_split, train_mask=train_mask)
+    outcome = apply_plan(frame, plan, target=target, split_present=has_split, train_mask=train_mask)
     return outcome.frame, list(outcome.warnings)
 
 
@@ -231,7 +242,7 @@ def resolve_features(
     cfg = dict(config or {})
     warnings: List[str] = []
     roles = _roles(manifest, frame)
-    target = (manifest.get("project") or {}).get("target") or {}
+    target = normalize_target(cfg.get("target")) if cfg.get("target") is not None else (manifest.get("project") or {}).get("target") or {}
     target_column = target.get("column") if isinstance(target, Mapping) else None
     excluded = {
         str(name)

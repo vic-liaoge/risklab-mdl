@@ -141,19 +141,18 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 |---|---|---|---|
 | 1 | 数据上传与项目引导 | `server_probe` → `project_init` → `dataset_load` → `dataset_columns` | **目标字段 + 任务类型**（前置确认）、列角色 |
 | 2 | 样本数据分析 | `dataset_profile` | 是否抽样、图表数量上限 |
-| 3 | 特征分析 | `feature_analyze` → `feature_charts` | 分箱方法 / 箱数 / （自定义切点） |
-| 4 | 模型选型 | `model_catalog` | 算法（dt/lr/gbdt/xgb/lgb） |
-| 5 | 特征筛选 | `feature_prescreen` | 五道阈值、（可选）`feature_refine` 的迭代参数 |
-| 6 | 入模前检查与特征精调 | `preprocess_check` → `preprocess_apply` → `feature_refine` | 缺失策略 / 编码方式 / 盖帽 / 手动分箱切点 |
-| 7 | 样本划分 | `dataset_split` | 划分方式 / 比例 / seed / 表达式 |
+| 3 | 样本划分 | `dataset_split` | 划分方式 / 比例 / seed / 表达式 |
+| 4 | 特征分析 | `feature_analyze` → `feature_charts` | 分箱方法 / 箱数 / （自定义切点） |
+| 5 | 模型选型 | `model_catalog` | 算法（dt/lr/gbdt/xgb/lgb） |
+| 6 | 特征筛选 | `feature_prescreen` | 五道阈值、（可选）`feature_refine` 的迭代参数 |
+| 7 | 入模前检查与特征精调 | `preprocess_check` → `preprocess_apply` → `feature_refine` | 缺失策略 / 编码方式 / 盖帽 / 手动分箱切点 |
 | 8 | 模型训练（可选调参） | `model_train` → `model_tune` | 算法参数、是否调参、调参空间 |
 | 9 | 模型结果确认 | `model_evaluate` → `run_list` → `run_compare` → `model_confirm` → `report_build` | 确认阈值、选哪个 run |
 
-> **顺序纪律（重要）**：`feature_prescreen` 的正确取数是 **train**，`feature_refine` 是 **train + val**。
-> 本文主干把"特征筛选(5)"排在"样本划分(7)"之前，此时工具会**使用全量数据**并给出告警
-> ——「未找到可用的 split/split.json ⇒ 初筛使用全量数据」。这属于已知口径风险：
-> 若用户在意数据穿越，就先做环节 7 的划分再回到环节 5/6（工具会自动只用 train/train+val）。
-> 无论哪种顺序，**必须在回复里说明当前用的是哪个口径**。
+> **顺序纪律（重要）**：先划分，再做监督式特征分析、初筛和预处理。
+> `feature_analyze` 和 `feature_prescreen` 只在 **train** 上拟合；`feature_refine` 可用 **train + val**。
+> 正式流程给 `feature_analyze` 传 `fit_scope="train"`；若缺少可用划分，修复划分后再继续。
+> 用户明确需要全量探索时才使用 `fit_scope="all"`，并标明结果不能证明独立验证表现。
 
 ---
 
@@ -233,7 +232,37 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 
 ---
 
-### 环节 3 · 特征分析
+### 环节 3 · 样本划分
+
+**问什么**
+
+| 问题 | 选项 | 默认 |
+|---|---|---|
+| 划分方式 | 不划分 `none` / 随机 `random` / 分层 `stratified` / 按字段 `field` | 工具侧默认 `none`；**本 skill 建议 7:2:1 分层**（要跟用户明说"全量口径指标不代表样本外表现"） |
+| 比例 | 7:2:1 / 6:2:2 / 8:1:1 | 7:2:1 |
+| seed | 任意整数（同 seed 可逐行复现） | 42 |
+| 分层依据 | 目标列 / 其它类别列 | 目标列 |
+| 按字段划分的表达式 | 如 `month in ("2026-01","2026-02")` | — |
+| 时间列（可选，给 PSI 用） | 列名 | 用推断/用户指定 |
+| **OOT 时间外子集（V3）** | 不划分 OOT / 按月份列表 / 按字段表达式 `expr_oot` | 不划分 |
+
+**调哪个工具**
+
+```jsonc
+{"project_dir": "D:/work/mdl-sample_2000",
+ "config": {"mode": "stratified", "ratios": [0.7, 0.2, 0.1], "seed": 42,
+            "stratify_by": "y", "time_column": "month"}}
+```
+
+**如何展示**：`train/val/test` 行数与占比、`label_distribution`（各类占比是否与整体一致）、
+`fingerprint`（后续训练复现要核对的掩码指纹）、`mode=none` 时明说"全量口径，指标不代表样本外表现"。
+
+**失败与重试**：`expression_invalid` ⇒ 把 `error.message` 里的位置与原表达式转述，
+按 `hint` 的示例改写（禁函数调用/属性访问/赋值/分号）；`config_invalid` ⇒ 比例和必须为 1、分层列必须存在。
+
+---
+
+### 环节 4 · 特征分析
 
 **问什么**
 
@@ -272,7 +301,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 
 ---
 
-### 环节 4 · 模型选型
+### 环节 5 · 模型选型
 
 **问什么**
 
@@ -297,7 +326,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 
 ---
 
-### 环节 5 · 特征筛选
+### 环节 6 · 特征筛选
 
 **问什么**
 
@@ -328,7 +357,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 
 ---
 
-### 环节 6 · 入模前检查与特征精调
+### 环节 7 · 入模前检查与特征精调
 
 **问什么**
 
@@ -369,36 +398,6 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 **失败与重试**：`spec_invalid` ⇒ 按 `error.message` 里指出的键/列/策略修 `spec`（未知键会被拒绝，
 不要靠猜）；`dependency_missing`（精筛缺 lightgbm）⇒ 给 pip 命令，或跳过精筛直接用初筛结果
 （并说明"未做精筛"）；`config_invalid`（精筛 val 为空）⇒ 先 `dataset_split` 或改用 `keep/drop` 显式清单。
-
----
-
-### 环节 7 · 样本划分
-
-**问什么**
-
-| 问题 | 选项 | 默认 |
-|---|---|---|
-| 划分方式 | 不划分 `none` / 随机 `random` / 分层 `stratified` / 按字段 `field` | 工具侧默认 `none`；**本 skill 建议 7:2:1 分层**（要跟用户明说"全量口径指标不代表样本外表现"） |
-| 比例 | 7:2:1 / 6:2:2 / 8:1:1 | 7:2:1 |
-| seed | 任意整数（同 seed 可逐行复现） | 42 |
-| 分层依据 | 目标列 / 其它类别列 | 目标列 |
-| 按字段划分的表达式 | 如 `month in ("2026-01","2026-02")` | — |
-| 时间列（可选，给 PSI 用） | 列名 | 用推断/用户指定 |
-| **OOT 时间外子集（V3）** | 不划分 OOT / 按月份列表 / 按字段表达式 `expr_oot` | 不划分 |
-
-**调哪个工具**
-
-```jsonc
-{"project_dir": "D:/work/mdl-sample_2000",
- "config": {"mode": "stratified", "ratios": [0.7, 0.2, 0.1], "seed": 42,
-            "stratify_by": "y", "time_column": "month"}}
-```
-
-**如何展示**：`train/val/test` 行数与占比、`label_distribution`（各类占比是否与整体一致）、
-`fingerprint`（后续训练复现要核对的掩码指纹）、`mode=none` 时明说"全量口径，指标不代表样本外表现"。
-
-**失败与重试**：`expression_invalid` ⇒ 把 `error.message` 里的位置与原表达式转述，
-按 `hint` 的示例改写（禁函数调用/属性访问/赋值/分号）；`config_invalid` ⇒ 比例和必须为 1、分层列必须存在。
 
 ---
 

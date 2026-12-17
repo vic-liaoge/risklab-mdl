@@ -15,6 +15,7 @@ import json
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -206,6 +207,50 @@ class StdioSmokeTests(unittest.TestCase):
             self.assertIn(key, data, f"data 缺少 {key}")
             self.assertEqual(data[key], payload[key], f"data.{key} 与顶层 {key} 不一致")
         self.assertEqual(payload.get("status"), "ok")
+
+
+    def test_mcp_journal_persists_parameter_changes_and_visible_failures(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="risklab-journal-") as work:
+            csv = Path(work) / "synthetic.csv"
+            csv.write_text("x,y\n" + "".join(f"{i},{i % 2}\n" for i in range(40)), encoding="utf-8")
+
+            def call(request_id, name, arguments):
+                response = self.client.request(request_id, "tools/call", {
+                    "name": name, "arguments": arguments,
+                })
+                result = response.get("result") or {}
+                self.assertFalse(result.get("isError"), response)
+                return extract_payload(result)
+
+            initialized = call(5, "project_init", {"csv_path": str(csv)})
+            self.assertEqual(initialized["status"], "ok", initialized)
+            root = Path(initialized["data"]["project_dir"])
+            loaded = call(6, "dataset_load", {"csv_path": str(csv)})
+            self.assertEqual(loaded["status"], "ok", loaded)
+            for request_id, seed in ((7, 42), (8, 43)):
+                split = call(request_id, "dataset_split", {
+                    "project_dir": str(root),
+                    "config": {
+                        "mode": "random", "ratios": [0.6, 0.2, 0.2], "seed": seed,
+                        "target": {"column": "y", "task": "binary"},
+                    },
+                })
+                self.assertEqual(split["status"], "ok", split)
+            p = root / "journal.jsonl"
+            raw = p.read_text(encoding="utf-8")
+            rows = [json.loads(row) for row in raw.splitlines()]
+            self.assertEqual([row["tool"] for row in rows], [
+                "project_init", "dataset_load", "dataset_split", "dataset_split",
+            ])
+            self.assertTrue(all(row["ts"] and row["result"] == "ok" for row in rows))
+            self.assertNotEqual(rows[-2]["args_digest"], rows[-1]["args_digest"])
+            self.assertIn("split/split.json", rows[-1]["artifact_paths"])
+            self.assertNotIn("synthetic.csv", raw)
+            p.rename(root / "journal.previous.jsonl")
+            p.mkdir()
+            load = call(9, "dataset_load", {"csv_path": str(csv)})
+            self.assertEqual(load["status"], "ok", load)
+            self.assertTrue(any("审计日志未写入" in w for w in load["warnings"]), load)
 
 
 class SdkAdapterTests(unittest.TestCase):

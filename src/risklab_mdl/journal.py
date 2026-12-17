@@ -10,7 +10,7 @@ agent 会话记录不可控（客户端可能裁剪/轮转），所以审计要�
 ★ 记录什么、不记录什么
 ----------------------
 - 只记**实质变更类**调用（project_init / dataset_load / preprocess_apply /
-  dataset_split / feature_prescreen / feature_refine / model_train / model_tune /
+  dataset_split / dataset_profile / feature_analyze / feature_prescreen / feature_refine / model_train / model_tune /
   model_evaluate / model_confirm / report_build / model_document / model_score /
   model_scorecard）；
 - 只读查询（run_list / run_compare / model_catalog / dataset_columns /
@@ -27,7 +27,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-from .platform.fs import read_json
+from .artifacts.manifest import now_iso
+from .platform.fs import file_lock
 from .artifacts.layout import resolve_project
 
 __all__ = [
@@ -46,6 +47,8 @@ RECORDED_TOOLS: frozenset[str] = frozenset(
     {
         "project_init",
         "dataset_load",
+        "dataset_profile",
+        "feature_analyze",
         "preprocess_apply",
         "dataset_split",
         "feature_prescreen",
@@ -72,7 +75,7 @@ def _args_digest(args: Mapping[str, Any]) -> str:
     但入参原文（含数据路径）不落盘。"""
     try:
         payload = json.dumps(
-            {str(k): v for k, v in args.items() if k != "config"}, sort_keys=True
+            {str(k): v for k, v in args.items()}, sort_keys=True, default=str
         )
     except (TypeError, ValueError):
         payload = repr(args)
@@ -105,8 +108,9 @@ def record_call(
             "run_id": run_id,
             "artifact_paths": [str(p) for p in (artifact_paths or [])],
         }
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with file_lock(path.with_suffix(".lock"), timeout=5):
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return path
     except Exception:  # noqa: BLE001 - 审计失败必须可见但不得阻断
         return None
@@ -138,6 +142,4 @@ def read_journal(project_dir, *, limit: Optional[int] = None) -> List[Dict[str, 
 
 
 def _now_iso() -> str:
-    from .manifest import now_iso
-
     return now_iso()

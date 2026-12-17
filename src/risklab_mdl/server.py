@@ -239,7 +239,10 @@ def register_tools(mcp: Any) -> Any:
     )
     def project_init(csv_path: str) -> Dict[str, Any]:
         result = _project_init(csv_path)
-        record_call(result.get("project_dir") or csv_path, tool="project_init", args={"csv_path": csv_path}, result=result.get("status", "error"))
+        project_dir = (result.get("data") or {}).get("project_dir")
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "project_init", args={"csv_path": csv_path})
+        )
         return result
 
     @mcp.tool(
@@ -252,7 +255,10 @@ def register_tools(mcp: Any) -> Any:
     )
     def dataset_load(csv_path: str) -> Dict[str, Any]:
         result = _dataset_load(csv_path)
-        record_call(result.get("project_dir") or csv_path, tool="dataset_load", args={"csv_path": csv_path}, result=result.get("status", "error"))
+        project_dir = (result.get("data") or {}).get("project_dir")
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "dataset_load", args={"csv_path": csv_path})
+        )
         return result
 
     @mcp.tool(
@@ -277,7 +283,11 @@ def register_tools(mcp: Any) -> Any:
     def dataset_profile(
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _dataset_profile(project_dir, config)
+        result = _dataset_profile(project_dir, config)
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "dataset_profile", args={"config": config})
+        )
+        return result
 
     @mcp.tool(
         name="feature_analyze",
@@ -291,7 +301,11 @@ def register_tools(mcp: Any) -> Any:
     def feature_analyze(
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        return _feature_analyze(project_dir, config)
+        result = _feature_analyze(project_dir, config)
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "feature_analyze", args={"config": config})
+        )
+        return result
 
     @mcp.tool(
         name="feature_charts",
@@ -334,7 +348,7 @@ def register_tools(mcp: Any) -> Any:
         project_dir: str, spec: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         result = _preprocess_apply(project_dir, spec)
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "preprocess_apply"))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "preprocess_apply", args={"config": config}))
         return result
 
     @mcp.tool(
@@ -349,7 +363,7 @@ def register_tools(mcp: Any) -> Any:
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         result = _dataset_split(project_dir, config)
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "dataset_split"))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "dataset_split", args={"config": config}))
         return result
 
     @mcp.tool(
@@ -366,7 +380,7 @@ def register_tools(mcp: Any) -> Any:
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         result = _feature_prescreen(project_dir, config)
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "feature_prescreen"))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "feature_prescreen", args={"config": config}))
         return result
 
     @mcp.tool(
@@ -382,7 +396,7 @@ def register_tools(mcp: Any) -> Any:
         project_dir: str, config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         result = _feature_refine(project_dir, config)
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "feature_refine"))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "feature_refine", args={"config": config}))
         return result
 
     @mcp.tool(
@@ -412,7 +426,7 @@ def register_tools(mcp: Any) -> Any:
     ) -> Dict[str, Any]:
         result = _model_train(project_dir, config)
         run_id = result.get("run_id") or (result.get("data") or {}).get("run_id")
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_train", run_id=run_id))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_train", run_id=run_id, args={"config": config}))
         return result
 
     @mcp.tool(
@@ -430,7 +444,7 @@ def register_tools(mcp: Any) -> Any:
     ) -> Dict[str, Any]:
         result = _model_tune(project_dir, config, mode)
         run_id = result.get("run_id") or (result.get("data") or {}).get("run_id")
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_tune", run_id=run_id, args={"mode": mode}))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_tune", run_id=run_id, args={"mode": mode, "config": config}))
         return result
 
     @mcp.tool(
@@ -447,7 +461,7 @@ def register_tools(mcp: Any) -> Any:
         config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         result = _model_evaluate(project_dir, run_id, config)
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_evaluate", run_id=run_id))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_evaluate", run_id=run_id, args={"config": config}))
         return result
 
     @mcp.tool(
@@ -483,7 +497,7 @@ def register_tools(mcp: Any) -> Any:
         thresholds: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         result = _model_confirm(project_dir, run_id, thresholds)
-        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_confirm", run_id=run_id))
+        result.setdefault("warnings", []).extend(_journal_note(result, project_dir, "model_confirm", run_id=run_id, args={"thresholds": thresholds}))
         return result
 
     @mcp.tool(
@@ -512,7 +526,9 @@ def register_tools(mcp: Any) -> Any:
         config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         result = _model_document(project_dir, run_id, config)
-        record_call(project_dir, tool="model_document", args={"run_id": run_id}, result=result.get("status", "error"), run_id=run_id)
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "model_document", run_id=run_id, args={"config": config})
+        )
         return result
 
     @mcp.tool(
@@ -521,7 +537,7 @@ def register_tools(mcp: Any) -> Any:
             "逐客户打分明细（V3 交付物）：仅对 stage ∈ {candidate, confirmed} 的 run 可用"
             "（E5 注册表），其余返回 needs_user_input。对外部数据 CSV 出 "
             "predict_proba + fico_score（多分类另有逐类概率列），落 "
-            "runs/<run_id>/score/打分明细_<时间码>.csv。缺列/训练期未见取值当场报错。"
+            "runs/<run_id>/score/打分明细_<时间码>.csv。缺列/训练期未见取值或无法验证原始输入回放时阻止出分。"
         ),
     )
     def model_score(
@@ -531,7 +547,9 @@ def register_tools(mcp: Any) -> Any:
         config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         result = _model_score(project_dir, run_id, data_path, config)
-        record_call(project_dir, tool="model_score", args={"run_id": run_id, "data_path": data_path}, result=result.get("status", "error"), run_id=run_id)
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "model_score", run_id=run_id, args={"data_path": data_path, "config": config})
+        )
         return result
 
     @mcp.tool(
@@ -549,7 +567,9 @@ def register_tools(mcp: Any) -> Any:
         config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         result = _model_scorecard(project_dir, run_id, config)
-        record_call(project_dir, tool="model_scorecard", args={"run_id": run_id}, result=result.get("status", "error"), run_id=run_id)
+        result.setdefault("warnings", []).extend(
+            _journal_note(result, project_dir, "model_scorecard", run_id=run_id, args={"config": config})
+        )
         return result
 
     return mcp
@@ -561,21 +581,24 @@ def build_server() -> Any:
     return register_tools(mcp)
 
 
-def _journal_note(result: Dict[str, Any], project_dir: str, tool: str, *, run_id=None, args=None) -> List[str]:
+def _journal_note(result: Dict[str, Any], project_dir: Optional[str], tool: str, *, run_id=None, args=None) -> List[str]:
     """统一审计接线：``record_call`` 写 journal.jsonl；写失败降级为一条 warning。
 
     审计是旁路（失败不阻断业务），但**降级必须可见**——「审计没写上」本身
     就是合规场景要知道的降级事实。
     """
+    if not project_dir:
+        return ["审计日志未写入：工具没有返回有效项目目录。"]
     note = record_call(
         project_dir,
         tool=tool,
         args=args,
         result=result.get("status") or "error",
-        run_id=run_id,
+        run_id=(result.get("data") or {}).get("run_id") or run_id,
+        artifact_paths=result.get("artifacts") or [],
     )
     if note is None:
-        return []
+        return ["审计日志未写入：无法追加项目调用记录，请检查项目目录及写入权限。"]
     return [f"调用已记入审计日志 {note.name}"]
 
 

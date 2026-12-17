@@ -578,7 +578,9 @@ def _split_spec_from_project(project_dir) -> Optional[Dict[str, Any]]:
     except Exception:  # noqa: BLE001 - 划分文件坏了不阻断预处理，但要告警
         return {"__error__": True}
     spec = doc.get("spec") if isinstance(doc, dict) else None
-    return spec if isinstance(spec, Mapping) else None
+    if not isinstance(spec, Mapping) or not spec:
+        return {"__error__": True}
+    return dict(spec) | {"__stored_fingerprint__": doc.get("fingerprint")}
 
 
 def _train_rows(
@@ -981,27 +983,25 @@ def preprocess_apply(
         split_present = split_spec is not None
         train_mask: Optional[pd.Series] = None
         if split_spec:
-            if split_spec.get("__error__"):
-                warnings.append("split/split.json 无法解析：WOE 拟合范围退回全量（划分口径不可用）")
-            else:
-                try:
-                    split_result = split_frame(
-                        frame, SplitSpec.from_config(split_spec), target=target["column"]
-                    )
-                    n_train = int(split_result.counts.get("train", 0))
-                    if n_train:
-                        train_mask = split_result.train_mask.reindex(frame.index).fillna(False)
-                        warnings.append(
-                            f"统计量拟合使用 train 子集（{n_train} 行，"
-                            f"split 指纹 {split_result.fingerprint}）："
-                            f"缺失填充值 / quantile 盖帽分位点 / onehot 取值清单 / "
-                            f"ordinal 映射均只在 train 行上拟合"
-                        )
-                except Exception as exc:  # noqa: BLE001 - 划分复算失败不阻断，但显式告警
-                    warnings.append(
-                        f"split/split.json 无法复算（{type(exc).__name__}: {exc}）："
-                        f"WOE 拟合范围退回全量"
-                    )
+            try:
+                if split_spec.get("__error__"):
+                    raise ConfigError("已存样本划分无法读取")
+                expected = split_spec.get("__stored_fingerprint__")
+                spec_config = {k: v for k, v in split_spec.items() if k != "__stored_fingerprint__"}
+                split_result = split_frame(frame, SplitSpec.from_config(spec_config), target=target["column"])
+                if expected and split_result.fingerprint != expected:
+                    raise ConfigError("复算的划分成员与原记录不同")
+                n_train = int(split_result.counts.get("train", 0))
+                if not n_train:
+                    raise ConfigError("训练子集为空")
+                train_mask = split_result.train_mask.reindex(frame.index).fillna(False)
+                warnings.append(
+                    f"统计量仅用 train 子集（{n_train} 行），split 指纹 {split_result.fingerprint}"
+                )
+            except (ConfigError, DataError, ValueError) as exc:
+                return result_error(
+                    "split_invalid", f"无法验证训练划分：{exc}", "请重新执行 dataset_split"
+                )
         elif not split_present:
             warnings.append(
                 "统计量在全量数据上拟合：val/test 分布信息已渗入训练特征，"

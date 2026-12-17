@@ -21,7 +21,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -33,6 +36,7 @@ from .. import __version__
 from ..artifacts.layout import resolve_project
 from ..artifacts.manifest import ManifestError, now_iso, read_manifest, update_manifest
 from ..core.errors import ConfigError, DataError, ModelError
+from ..core.encode import apply_encode_meta
 from ..core.package import ModelPackage, predict_proba_matrix
 from ..core.tuning import (
     ObjectiveWeights,
@@ -42,6 +46,7 @@ from ..core.tuning import (
     validate_tune_on,
     weights_from_metrics,
 )
+from ..data.identity import check_source_identity
 from ..data.loader import (
     normalize_target,
     read_csv_auto,
@@ -70,7 +75,7 @@ from ..models.train import (
     FitOutcome,
     fit_model,
 )
-from ..platform.fs import atomic_write_json, atomic_write_text
+from ..platform.fs import atomic_write_json, atomic_write_text, file_lock
 from ..runs import (
     read_run,
     load_run_package,
@@ -225,6 +230,27 @@ class _Prepared:
         return {name: int(mask.sum()) for name, mask in self.masks.items()}
 
 
+def _input_identity(prepared: _Prepared) -> Dict[str, Any]:
+    """Pin the model frame, exact ordered membership, and target definition."""
+    frame = prepared.frame
+    schema = [(str(name), str(dtype)) for name, dtype in frame.dtypes.items()]
+    digest = hashlib.sha256()
+    digest.update(json.dumps(schema, ensure_ascii=False).encode("utf-8"))
+    digest.update(pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype="<u8").tobytes())
+    masks = {
+        name: hashlib.sha256(mask.to_numpy(dtype=np.bool_).tobytes()).hexdigest()
+        for name, mask in sorted(prepared.masks.items())
+    }
+    return {
+        "schema": "risklab-mdl.run-input/1",
+        "model_frame_sha256": digest.hexdigest(),
+        "subset_sha256": masks,
+        "target": prepared.target,
+        "split_fingerprint": prepared.split_info.get("fingerprint"),
+        "data_source": prepared.model_frame.source,
+    }
+
+
 def _prepare(
     project_dir: str, cfg: Mapping[str, Any], *, require_algorithm: bool = True
 ) -> Tuple[Optional[_Prepared], Optional[Dict[str, Any]]]:
@@ -232,6 +258,15 @@ def _prepare(
     layout = resolve_project(project_dir)
     manifest = read_manifest(layout.project_dir)
     target = _target_of(manifest, cfg)
+    if cfg.get("holdout_policy", "legacy") not in ("legacy", "defer"):
+        raise ConfigError("config.holdout_policy 只允许 legacy 或 defer")
+    if cfg.get("holdout_policy") == "defer" and not (
+        layout.subdir("split") / "split.json"
+    ).is_file():
+        raise ConfigError("保留评估集前必须先执行 dataset_split")
+    source = _csv_path(layout, manifest)
+    if source is not None and (manifest.get("project") or {}).get("source_sha256"):
+        check_source_identity(manifest["project"], source)
     if target is None:
         return None, _needs_target_payload(
             layout, manifest, "尚未确认目标字段（config.target.column）"
@@ -429,10 +464,49 @@ def _matrix_for(package: ModelPackage, X: pd.DataFrame) -> Tuple[np.ndarray, Lis
     return predict_proba_matrix(X, package)
 
 
+def _prove_raw_woe_replay(prepared: _Prepared, package: ModelPackage) -> Optional[str]:
+    """Verify a narrow, self-contained raw CSV replay against fitted LR inputs."""
+    raw = prepared.model_frame.raw_replay_sample
+    meta = prepared.model_frame.raw_replay_meta
+    if prepared.algorithm != "lr" or raw is None or raw.empty or not meta:
+        return None
+    applied = [name for name in package.features if name in meta["applied"]]
+    if not applied:
+        return None
+    replay_meta = {
+        **meta, "applied": applied,
+        "woe_tables": {name: meta["woe_tables"][name] for name in applied},
+    }
+    fitted = prepared.frame.loc[raw.index, package.features]
+    try:
+        replay = apply_encode_meta(raw[package.features], replay_meta)
+        pd.testing.assert_frame_equal(replay[package.features], fitted, check_dtype=False)
+        left, left_classes = _matrix_for(package, fitted)
+        right, right_classes = _matrix_for(package, replay)
+        if left_classes != right_classes or not np.allclose(left, right, rtol=1e-7, atol=1e-9):
+            return "原始 WOE 回放与训练概率不一致，已保留原始打分限制。"
+    except (AssertionError, KeyError, ConfigError, DataError, ModelError) as exc:
+        return f"无法验证原始 WOE 回放（{type(exc).__name__}），已保留原始打分限制。"
+    package.encode_meta = replay_meta
+    package.preprocess_spec = {
+        **package.preprocess_spec,
+        "raw_replay": {
+            "schema": "risklab-mdl.raw-woe-replay/1",
+            "verified_rows": len(raw),
+            "sample_scope": "train",
+            "rtol": 1e-7,
+            "atol": 1e-9,
+        },
+    }
+    return "纯文本 WOE 的原始输入回放已与训练期特征及逐行概率核对。"
+
+
 def _fit_and_measure(
     prepared: _Prepared,
     *,
     params: Optional[Mapping[str, Any]] = None,
+    measure_holdouts: bool = True,
+    prove_raw_replay: bool = True,
     extra_warnings: Optional[Sequence[str]] = None,
 ) -> Tuple[FitOutcome, Dict[str, Any], List[str]]:
     """训练 + 产出 train/val/test 指标（训练与调参共用）。"""
@@ -462,9 +536,15 @@ def _fit_and_measure(
         },
         label_spec_digest=_label_digest(prepared.encoding),
     )
-    metrics, metric_warnings = _measure_subsets(prepared, outcome.package)
+    if prove_raw_replay:
+        note = _prove_raw_woe_replay(prepared, outcome.package)
+        if note:
+            warnings.append(note)
+    metrics, metric_warnings = _measure_subsets(prepared, outcome.package, include_holdouts=measure_holdouts)
     warnings.extend(outcome.warnings)
     warnings.extend(metric_warnings)
+    if not measure_holdouts:
+        warnings.append("本次拟合不计算 test/OOT 指标，选定模型后运行 model_evaluate。")
     outcome.package.metrics = run_metrics_summary(metrics)
     return outcome, metrics, warnings
 
@@ -479,11 +559,11 @@ def _label_digest(encoding: LabelEncoding) -> str:
 
 
 def _measure_subsets(
-    prepared: _Prepared, package: ModelPackage
+    prepared: _Prepared, package: ModelPackage, *, include_holdouts: bool = True
 ) -> Tuple[Dict[str, Any], List[str]]:
     """训练期子集指标（train/val/test/oot）+ 模型学反告警汇总。"""
     subsets: Dict[str, Tuple[Any, Any]] = {}
-    for name in SUBSET_NAMES:
+    for name in SUBSET_NAMES if include_holdouts else ("train", "val"):
         mask = prepared.masks.get(name)
         if mask is None:
             subsets[name] = (None, None)
@@ -544,7 +624,8 @@ def _metrics_document(
         "warnings": list(warnings or []),
     }
     for name in SUBSET_NAMES:
-        doc[name] = metrics.get(name, {"status": "skipped", "reason": "子集为空"})
+        reason = "留出指标延后至 model_evaluate" if name in ("test", "oot") else "子集为空"
+        doc[name] = metrics.get(name, {"status": "skipped", "reason": reason})
     if prepared.task == "multiclass":
         doc["multi"] = {
             name: {
@@ -614,7 +695,8 @@ def model_train(
 
         try:
             outcome, metrics, warnings = _fit_and_measure(
-                prepared, params=cfg.get("params")
+                prepared, params=cfg.get("params"),
+                measure_holdouts=cfg.get("holdout_policy") != "defer",
             )
         except ModelError as exc:
             return _model_error_payload(exc)
@@ -637,6 +719,8 @@ def model_train(
             "bad_class": prepared.encoding.bad_class,
             "sample_sizes": prepared.counts(),
             "input_config": to_jsonable(cfg),
+            "input_identity": _input_identity(prepared),
+            "holdout_policy": cfg.get("holdout_policy", "legacy"),
         }
         run = write_run(
             prepared.layout,
@@ -764,7 +848,7 @@ def model_tune(
                 "config_invalid",
                 f"tune_on={tune_on!r} 不被允许：本工具只支持 'val'。"
                 f"用 train 调参与用 OOT 调参同属「让被优化对象参与选择」——"
-                f"val 是唯一「用完早停后仍未被选择过」的样本",
+                "val 用于早停与参数选择，因此不应视为独立评估。",
                 "把 config.tune_on 设为 'val'（默认值）",
             )
 
@@ -826,7 +910,7 @@ def model_tune(
         )
 
         def _trial_fn(params: Dict[str, Any], trial_index: int):
-            outcome, metrics, _warn = _fit_and_measure(prepared, params=params)
+            outcome, metrics, _warn = _fit_and_measure(prepared, params=params, measure_holdouts=False, prove_raw_replay=False)
             val = metrics.get("val") or {}
             train = metrics.get("train") or {}
             cv_auc = val.get("auc")
@@ -860,7 +944,8 @@ def model_tune(
             )
 
         outcome, metrics, fit_warnings = _fit_and_measure(
-            prepared, params=result.best_params
+            prepared, params=result.best_params,
+            measure_holdouts=cfg.get("holdout_policy") != "defer",
         )
         warnings = fit_warnings + tune_warnings
 
@@ -882,6 +967,8 @@ def model_tune(
             "bad_class": prepared.encoding.bad_class,
             "sample_sizes": prepared.counts(),
             "input_config": to_jsonable(cfg),
+            "input_identity": _input_identity(prepared),
+            "holdout_policy": cfg.get("holdout_policy", "legacy"),
             "tuning": {
                 "mode": "execute",
                 "tune_on": "val",
@@ -1012,7 +1099,13 @@ def _rebuild_for_run(layout, manifest: Mapping[str, Any], run: Mapping[str, Any]
     if not target or not target.get("column"):
         raise ConfigError("run 的 config.json 里没有目标列信息，无法重算评价指标")
     package = load_run_package(layout, run["run_id"])
-    model_frame = load_model_frame(layout, manifest, cfg)
+    source = _csv_path(layout, manifest)
+    if source is not None and (manifest.get("project") or {}).get("source_sha256"):
+        check_source_identity(manifest["project"], source)
+    # Restore preprocessing and target from training, not from the latest turn.
+    fitted = config.get("input_config") or {}
+    replay_cfg = {**cfg, "target": target, "preprocess": fitted.get("preprocess")}
+    model_frame = load_model_frame(layout, manifest, replay_cfg)
     frame = model_frame.frame
     if target["column"] not in frame.columns:
         raise ConfigError(
@@ -1158,7 +1251,17 @@ def _evaluate_run(
         return None, error
     assert run is not None
     prepared, package = _rebuild_for_run(layout, manifest, run, cfg)
+    expected = (run.get("config") or {}).get("input_identity")
+    current = _input_identity(prepared)
+    if expected and current != expected:
+        return None, result_error(
+            "evaluation_inputs_changed",
+            "数据、训练变换或划分成员与原 run 不一致，已保留原评价。",
+            "恢复原数据和划分后再评价；新版数据请另建项目或训练新 run。",
+        )
     warnings = list(prepared.warnings)
+    if not expected:
+        warnings.append("历史 run 未记录输入身份，本次只保留为未验证的重算，不能证明同口径。")
 
     subsets: Dict[str, Tuple[Any, Any]] = {}
     for name in SUBSET_NAMES:
@@ -1301,7 +1404,24 @@ def _evaluate_run(
             "bad_index": int(prepared.encoding.bad_index),
             "label_scheme": "y_bin = (y == bad_index)，1=坏 / 0=好",
         }
-    atomic_write_json(files.metrics_path, to_jsonable(metrics_doc))
+    eval_id = uuid.uuid4().hex
+    metrics_doc["evaluation_id"] = eval_id
+    metrics_doc["input_identity_verified"] = bool(expected)
+    metrics_doc["input_identity"] = current
+    metrics_doc["evaluation_options"] = {
+        "time_column": time_column,
+        "psi_base_months": cfg.get("psi_base_months"),
+    }
+    history = files.run_dir / "evaluation_history"
+    history.mkdir(parents=True, exist_ok=True)
+    initial = history / "initial_metrics.json"
+    # Serialise publication of the compatibility metrics and preserve the original first.
+    with file_lock(history / ".history.lock", timeout=5):
+        if not initial.exists() and files.metrics_path.is_file():
+            atomic_write_text(initial, files.metrics_path.read_text(encoding="utf-8"))
+        revision = history / f"{eval_id}.json"
+        atomic_write_json(revision, to_jsonable(metrics_doc))
+        atomic_write_json(files.metrics_path, to_jsonable(metrics_doc))
     update_run(
         layout,
         run_id,
@@ -1311,7 +1431,7 @@ def _evaluate_run(
         # E5：评价通过 ⇒ 晋升 candidate（可对外出分）
         stage="candidate",
     )
-    artifacts = [layout.rel(files.metrics_path)] + [layout.rel(p) for p in written]
+    artifacts = [layout.rel(files.metrics_path), layout.rel(revision)] + [layout.rel(p) for p in written]
     artifacts += [layout.rel(p) for p in chart_paths]
     return (
         {
@@ -1330,6 +1450,7 @@ def _evaluate_run(
             "warnings": warnings,
             "artifacts": artifacts,
             "metrics_document": metrics_doc,
+            "evaluation_id": eval_id,
         },
         None,
     )
@@ -1374,7 +1495,7 @@ def model_evaluate(
 def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """确认闸门阈值：``ks_min`` / ``psi_max``（数值）+ ``ks_source``（子集名或 None）。
 
-    ``ks_source`` 可选：``"val"``（默认）/ ``"oot"``（按 OOT 子集的 KS 确认）。
+    ``ks_source`` 可选 val（默认）、test、oot；从不回退到训练集。
     """
     thresholds = dict(DEFAULT_THRESHOLDS)
     for key in thresholds:
@@ -1388,17 +1509,17 @@ def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]
     ks_source_raw = raw.get("ks_source") if raw else None
     if ks_source_raw is not None:
         ks_source = str(ks_source_raw).strip().lower()
-        if ks_source not in SUBSET_NAMES:
+        if ks_source not in ("val", "test", "oot"):
             raise ConfigError(
                 f"thresholds.ks_source 只允许 "
-                f"{list(SUBSET_NAMES)}（默认 val），收到 {ks_source_raw!r}"
+                f"val / test / oot（默认 val），收到 {ks_source_raw!r}"
             )
         thresholds["ks_source"] = ks_source
     else:
         thresholds["ks_source"] = "val"
-    if thresholds["ks_min"] < 0 or thresholds["ks_min"] > 1:
+    if not np.isfinite(thresholds["ks_min"]) or not 0 <= thresholds["ks_min"] <= 1:
         raise ConfigError(f"thresholds.ks_min 必须落在 [0, 1]，当前 {thresholds['ks_min']}")
-    if thresholds["psi_max"] < 0:
+    if not np.isfinite(thresholds["psi_max"]) or thresholds["psi_max"] < 0:
         raise ConfigError(f"thresholds.psi_max 不能为负，当前 {thresholds['psi_max']}")
     return thresholds
 
@@ -1424,9 +1545,30 @@ def model_confirm(
             return error
         assert run is not None
         rid = run["run_id"]
+        source = _csv_path(layout, manifest)
+        if source is not None and (manifest.get("project") or {}).get("source_sha256"):
+            check_source_identity(manifest["project"], source)
         metrics_doc = run.get("metrics")
         warnings: List[str] = []
         artifacts: List[str] = []
+
+        ks_source = th["ks_source"]
+        if (run.get("config") or {}).get("holdout_policy") == "defer" and ks_source == "val":
+            return result_needs_input(
+                {
+                    "id": "independent_subset_required",
+                    "text": "开发验证集用于选模，不能作为留出评估依据。请选择 test 或 oot。",
+                    "options": [{"value": "test", "label": "测试集"}, {"value": "oot", "label": "时间外留出集"}],
+                },
+                {"ks_source": ks_source, "next_action": "model_evaluate"},
+            )
+        if (run.get("config") or {}).get("holdout_policy") == "defer" and not (
+            isinstance(metrics_doc, Mapping) and metrics_doc.get("evaluation_id")
+        ):
+            return result_needs_input(
+                {"id": "holdout_evaluation_required", "text": "请先评价选定模型，再确认留出集指标。", "options": []},
+                {"ks_source": ks_source, "run_id": rid, "next_action": "model_evaluate"},
+            )
 
         psi_block = (metrics_doc or {}).get("psi") if isinstance(metrics_doc, Mapping) else None
         need_eval = (
@@ -1447,34 +1589,32 @@ def model_confirm(
                 "PSI 结果是闸门的一部分，不能跳过"
             )
 
-        val = (metrics_doc or {}).get("val") or {}
-        train = (metrics_doc or {}).get("train") or {}
-        oot = (metrics_doc or {}).get("oot") or {}
-        ks_source = th.get("ks_source") or "val"
-        ks = None
-        if ks_source == "oot":
-            # 按 OOT 确认：oot 为空 / skipped（无划分 OOT）⇒ 无法确认，不回落到 val
-            oot_status = oot.get("status")
-            if oot.get("n"):
-                ks = oot.get("ks")
-                if ks is None and oot_status == "skipped":
-                    return result_needs_input(
-                        "确认闸门需要 KS：oot 子集存在但指标 skipped（"
-                        f"{oot.get('reason')}）—— 无法按 OOT 确认",
-                        "检查划分是否产出可用的 OOT 子集（坏/好两类齐备），"
-                        "或改用 thresholds.ks_source='val'（默认）",
+        if not need_eval:
+            expected = (run.get("config") or {}).get("input_identity")
+            if expected:
+                current, _package = _rebuild_for_run(layout, manifest, run, {})
+                if _input_identity(current) != expected:
+                    return result_error(
+                        "evaluation_inputs_changed", "当前数据或划分不再匹配原评价，未确认模型。",
+                        "请恢复原数据和划分，或为当前数据训练新 run。",
                     )
-            else:
-                return result_needs_input(
-                    "未划分 OOT，无法按 OOT 确认",
-                    "检查划分是否产出 OOT 子集，或改用 thresholds.ks_source='val'（默认）",
-                )
-        else:
-            ks = val.get("ks")
-            ks_source = "val"
-            if ks is None:
-                ks = train.get("ks")
-                ks_source = "train" if ks is not None else None
+
+        measured = (metrics_doc or {}).get(ks_source) or {}
+        ks = measured.get("ks")
+        if not measured.get("n") or measured.get("status") == "skipped":
+            return result_needs_input(
+                {
+                    "id": "confirmation_holdout_required",
+                    "text": f"{ks_source} 子集没有可用评价，不能确认。不会回退到训练集。",
+                    "options": [],
+                },
+                {
+                    "ks_source": ks_source,
+                    "next_action": "dataset_split",
+                    "hint": "请使用包含好、坏两类的样本补齐所选子集，重新评价后再确认。",
+                },
+            )
+        auc = measured.get("auc")
         psi = None
         if isinstance(metrics_doc.get("psi"), Mapping) and metrics_doc["psi"].get("enabled"):
             psi = metrics_doc["psi"].get("max_psi")
@@ -1488,7 +1628,11 @@ def model_confirm(
             "thresholds": th,
             "ks": ks,
             "ks_source": ks_source,
+            "auc": auc,
+            "evaluation_basis": "development_validation" if ks_source == "val" else "holdout",
+            "independent_validation_verified": False,
             "psi": psi,
+            "psi_scope": "model_period_stability" if psi is not None else None,
             "ks_gap": None if ks is None else round(float(ks_min) - float(ks), 6),
             "psi_gap": None if psi is None else round(float(psi) - float(psi_max), 6),
             "sample_sizes": (metrics_doc or {}).get("sample_sizes"),
@@ -1499,7 +1643,7 @@ def model_confirm(
             ),
             "task": (metrics_doc or {}).get("task"),
         }
-        if ks is None:
+        if ks is None or not np.isfinite(ks):
             failed.append("ks")
             checks.append(
                 f"KS 无法计算（{ks_source} 子集只有一类标签或指标 skipped）："
@@ -1512,6 +1656,11 @@ def model_confirm(
             )
         else:
             checks.append(f"KS {float(ks):.4f} ≥ 阈值 {ks_min:.4f}（{ks_source}）")
+
+        if (metrics_doc or {}).get("task") == "binary":
+            if auc is None or not np.isfinite(auc) or float(auc) < 0.5:
+                failed.append("direction")
+                checks.append(f"{ks_source} AUC 缺失或低于 0.5，坏类方向未通过确认")
 
         if psi is None:
             warnings.append(
@@ -1528,16 +1677,12 @@ def model_confirm(
         else:
             checks.append(f"PSI {float(psi):.4f} ≤ 阈值 {psi_max:.4f}")
 
-        n_val = int(val.get("n") or 0)
-        if n_val and n_val < 100:
-            warnings.append(
-                f"val 样本量只有 {n_val} 行：确认结论的可靠性有限（阈值判断的统计波动大）"
-            )
-        if ks_source == "oot":
-            warnings.append(
-                "确认按 OOT 子集的 KS 校验（thresholds.ks_source='oot'）："
-                "OOT 是训练/调参完全未见过的样本，确认口径最严格"
-            )
+        n_selected = int(measured["n"])
+        if n_selected < 100:
+            warnings.append(f"{ks_source} 样本量只有 {n_selected} 行：阈值判断的统计波动较大")
+        warnings.append(
+            "本次仅核对选定子集的数值阈值，不证明其从未参与选择，也不代表独立复核或上线批准。"
+        )
 
         data["checks"] = checks
         data["failed_checks"] = failed
@@ -1571,14 +1716,18 @@ def model_confirm(
             "algorithm": data["algorithm"],
             "task": data["task"],
             "thresholds": th,
+            "evaluation_id": (metrics_doc or {}).get("evaluation_id"),
+            "evaluation_basis": data["evaluation_basis"],
+            "independent_validation_verified": False,
             "metrics": {
                 "ks": ks,
                 "ks_source": ks_source,
                 "psi": psi,
+                "psi_scope": data["psi_scope"],
                 **{
-                    key: val.get(key)
+                    key: measured.get(key)
                     for key in ("auc", "gini", "lift", "n", "bad", "good")
-                    if key in val
+                    if key in measured
                 },
             },
             "checks": checks,

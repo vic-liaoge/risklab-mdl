@@ -39,7 +39,7 @@ from ..platform.fs import (
     detect_encoding,
     require_readable,
 )
-from ..core.utils import safe_ratio, same_value_rate
+from ..core.utils import label_matches_key, safe_ratio, same_value_rate
 
 __all__ = [
     "NUMERIC_SEMANTIC_TYPES",
@@ -694,11 +694,14 @@ def binary_bad_label(series: pd.Series, labels: Optional[Dict[str, str]]) -> str
 
     优先用 ``labels`` 中值为 ``bad`` 的那个键；否则取较大取值（约定 1=坏）。
     """
-    values = sorted({str(v) for v in series.dropna().unique()})
+    observed = series.dropna().unique()
+    values = sorted({str(v) for v in observed})
     if labels:
         for key, name in labels.items():
             if str(name).strip().lower() in ("bad", "1", "坏", "违约", "正例", "positive"):
-                return str(key)
+                key = str(key)
+                matches = [str(value) for value in observed if label_matches_key(value, key)]
+                return matches[0] if len(matches) == 1 else key
     return values[-1] if values else "1"
 
 

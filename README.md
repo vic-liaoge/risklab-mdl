@@ -9,7 +9,7 @@
 | L3 交互层 | `mcp/` | Claude Code / DSH / WorkBuddy 等客户端的 MCP 配置样例 |
 
 服务端不渲染弹窗、不维护流程状态机、不留会话状态；需要用户决策时返回结构化
-`needs_user_input` 载荷，由 skill / agent 呈现。**20 个 MCP 工具**全部注册可用。
+`needs_user_input` 载荷，由 skill / agent 呈现。**23 个 MCP 工具**全部注册可用。
 
 > **许可**：PolyForm Noncommercial License 1.0.0 —— 允许个人学习、研究、实验、
 > 爱好项目等**非商业用途**，**禁止商业使用**。商业授权请开 Issue 联系作者。
@@ -17,7 +17,7 @@
 ## 特性
 
 - **一条链路跑完建模**：读数据 → 画像 → 特征分析 → 初筛/精筛 → 预处理 → 划分 →
-  训练 → 调参 → 评价 → 确认 → 报告，20 个 MCP 工具覆盖。
+  训练 → 调参 → 评价 → 确认 → 报告，23 个 MCP 工具覆盖。
 - **产物契约化**：目录由 CSV 路径唯一决定（`mdl-<CSV 文件名>/`），布局与字段冻结，
   可复现、可审计。
 - **失败必须可见**：三态返回 `ok / needs_user_input / error`；任何降级进 `warnings`，
@@ -27,9 +27,11 @@
 
 ## 快速开始
 
+从带已有标签的 CSV 练习建模，可按 [新人 CSV 验收指南](docs/beginner-csv.md) 先锁定划分、延后留出评价，再核对报告。
+
 ```powershell
-git clone https://github.com/vic-liaoge/risklab-mdl-v2.git
-cd risklab-mdl-v2
+git clone https://github.com/vic-liaoge/risklab-mdl.git
+cd risklab-mdl
 
 # 1) 安装（可编辑模式，含 pytest 开发依赖）
 python -m pip install -e ".[dev]"
@@ -58,7 +60,7 @@ dataset_columns(project_dir="D:/work/mdl-my_data")
 > 示例宽表**不随仓库分发**。依赖外部样例的用例在样例缺失时会自动 skip，
 > 不影响其余测试与工具使用。
 
-## 工具清单（共 20 个）
+## 工具清单（共 23 个）
 
 `build_server().list_tools()` 的真实集合（[tests/test_server_smoke.py](tests/test_server_smoke.py) 严格断言）：
 
@@ -71,8 +73,9 @@ dataset_columns(project_dir="D:/work/mdl-my_data")
 | 预处理与划分 | `preprocess_check`、`preprocess_apply`、`dataset_split` |
 | 模型 | `model_catalog`、`model_train`、`model_tune`、`model_evaluate` |
 | 过程 | `run_list`、`run_compare`、`model_confirm`、`report_build` |
+| V3 交付 | `model_document`、`model_score`、`model_scorecard` |
 
-> 第 20 个 MCP 工具是 `server_probe`。**`doctor` 不是 MCP 工具**，它只有 CLI 形式
+> MCP 环境探针是 `server_probe`。**`doctor` 不是 MCP 工具**，它只有 CLI 形式
 > （`risklab-mdl-doctor` / `python -m risklab_mdl.doctor`）；两者实现同源，但入口不同。
 > 每个工具的「何时调用 / 入参示例 / 结果解读」见 [skill/references/tools.md](skill/references/tools.md)。
 
@@ -115,7 +118,7 @@ stdio 握手、skill 契约与静态红线（无 `fcntl`、无旧包名）。
 
 ```
 src/risklab_mdl/
-  server.py           MCP stdio 服务端（20 个工具注册）
+  server.py           MCP stdio 服务端（23 个工具注册）
   sdk.py              MCP SDK 兼容层
   protocol.py         三态响应构造（ok / needs_user_input / error）
   project.py          项目状态读取（manifest 角色、CSV 定位）

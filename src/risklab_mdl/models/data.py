@@ -42,7 +42,7 @@ import pandas as pd
 from ..artifacts.manifest import ManifestError
 from ..core.errors import ConfigError, DataError
 from ..core.split import SplitSpec, split_frame
-from ..data.loader import infer_roles, is_numeric_series, read_csv_auto
+from ..data.loader import infer_roles, is_numeric_series, normalize_target, read_csv_auto
 from ..platform.fs import read_json
 
 __all__ = [
@@ -73,6 +73,8 @@ class ModelFrame:
     processed_path: Optional[str] = None
     split_present: bool = False
     preprocess_spec_applied: bool = False
+    raw_replay_meta: Dict[str, Any] = field(default_factory=dict)
+    raw_replay_sample: Optional[pd.DataFrame] = None
 
 
 def _read_processed(layout, rel_path: str, fmt: str) -> pd.DataFrame:
@@ -90,7 +92,7 @@ def load_model_frame(
     """按模块说明的 ①→④ 优先级取数。"""
     cfg = dict(config or {})
     warnings: List[str] = []
-    target = (manifest.get("project") or {}).get("target")
+    target = normalize_target(cfg.get("target")) if cfg.get("target") is not None else (manifest.get("project") or {}).get("target")
     target_column = (target or {}).get("column") if isinstance(target, Mapping) else None
 
     # ---------- ① / ② 预处理产物 ----------
@@ -123,10 +125,22 @@ def load_model_frame(
     roles = _roles(manifest, frame)
     spec = cfg.get("preprocess")
     if spec:
+        split_doc = _split_doc(layout)
+        train_mask = None
+        if (layout.subdir("split") / "split.json").exists():
+            if not split_doc or not isinstance(split_doc.get("spec"), Mapping) or not split_doc["spec"]:
+                raise ConfigError("已存样本划分无法读取，请先重新执行 dataset_split")
+            split_spec = SplitSpec.from_config(_normalize_legacy_spec(split_doc["spec"]))
+            result = split_frame(frame, split_spec, target=target_column)
+            if split_doc.get("fingerprint") and result.fingerprint != split_doc["fingerprint"]:
+                raise ConfigError("复算的划分成员与原记录不同，请重新执行 dataset_split")
+            train_mask = result.train_mask
+            if not train_mask.any():
+                raise ConfigError("已存样本划分的训练集为空，请先重新执行 dataset_split")
         try:
-            frame, spec_warnings = _apply_preprocess(
+            frame, spec_warnings, proof_meta, proof_sample = _apply_preprocess(
                 frame, spec, target=target, roles=roles,
-                has_split=_split_doc(layout) is not None,
+                train_mask=train_mask,
             )
         except ConfigError as exc:
             raise ConfigError(
@@ -143,6 +157,8 @@ def load_model_frame(
             warnings=warnings,
             split_present=_split_doc(layout) is not None,
             preprocess_spec_applied=True,
+            raw_replay_meta=proof_meta,
+            raw_replay_sample=proof_sample,
         )
 
     # ---------- ④ 原始 CSV ----------
@@ -191,14 +207,34 @@ def _apply_preprocess(
     *,
     target: Any,
     roles: Mapping[str, Any],
-    has_split: bool,
-) -> Tuple[pd.DataFrame, List[str]]:
+    train_mask: Optional[pd.Series],
+) -> Tuple[pd.DataFrame, List[str], Dict[str, Any], Optional[pd.DataFrame]]:
     """用预处理层的 ``validate_spec`` + ``apply_plan`` 在内存里执行预处理规格。"""
     from ..preprocess.apply import apply_plan, validate_spec
 
-    plan = validate_spec(spec, frame, target=target, roles=roles, has_split=has_split)
-    outcome = apply_plan(frame, plan, target=target, split_present=has_split)
-    return outcome.frame, list(outcome.warnings)
+    has_split = train_mask is not None
+    plan = validate_spec(spec, frame, target=target, roles=roles, has_split=has_split, train_mask=train_mask)
+    outcome = apply_plan(frame, plan, target=target, split_present=has_split, train_mask=train_mask)
+    meta: Dict[str, Any] = {}
+    sample = None
+    # Initial replay support deliberately covers the pure, textual, train-only
+    # WOE path. Other or mixed transformations retain the scoring guard.
+    if (
+        train_mask is not None and bool(train_mask.any()) and outcome.encode
+        and not (outcome.fill or outcome.cap or outcome.binning)
+        and outcome.rows_in == outcome.rows_out
+        and all(item.get("strategy") == "woe" and item.get("woe_table") for item in outcome.encode)
+    ):
+        columns = [item["column"] for item in outcome.encode]
+        if all(frame[name].dropna().map(lambda value: isinstance(value, str)).all() for name in columns):
+            meta = {
+                "strategy": "woe",
+                "applied": columns,
+                "woe_tables": {item["column"]: item["woe_table"] for item in outcome.encode},
+                "woe_fit_desc": "train（split/split.json）",
+            }
+            sample = frame.loc[train_mask].head(1024).copy()
+    return outcome.frame, list(outcome.warnings), meta, sample
 
 
 def _split_doc(layout) -> Optional[Mapping[str, Any]]:
@@ -231,7 +267,7 @@ def resolve_features(
     cfg = dict(config or {})
     warnings: List[str] = []
     roles = _roles(manifest, frame)
-    target = (manifest.get("project") or {}).get("target") or {}
+    target = normalize_target(cfg.get("target")) if cfg.get("target") is not None else (manifest.get("project") or {}).get("target") or {}
     target_column = target.get("column") if isinstance(target, Mapping) else None
     excluded = {
         str(name)
@@ -395,19 +431,17 @@ def resolve_masks(
                 SplitSpec.from_config(_normalize_legacy_spec(doc["spec"])),
                 target=target_column,
             )
-        except Exception as exc:  # noqa: BLE001 - 复算失败必须可见
-            warnings.append(
-                f"split/split.json 无法复算（{type(exc).__name__}: {exc}）："
-                f"改为模型层内部划分"
-            )
+        except (ConfigError, DataError, ValueError) as exc:
+            raise ConfigError(f"已存样本划分无法复算，请重新划分：{exc}") from exc
         else:
+            if doc.get("fingerprint") and result.fingerprint != doc["fingerprint"]:
+                raise ConfigError("复算的划分成员与原记录不同，禁止改用其他划分。请重新划分")
             # 行数对齐校验：counts 覆盖全部子集（core 改造后含 oot；
             # 未改造时 oot 置空不参与，行数口径不变）。
             expected = sum(int(v) for v in (result.counts or {}).values())
             if expected != len(frame):
-                warnings.append(
-                    f"split.json 的行数（{expected}）与当前数据（{len(frame)}）不一致 —— "
-                    f"预处理可能删过行；split mask 无法对齐，改为内部划分"
+                raise ConfigError(
+                    f"划分行数（{expected}）与当前数据（{len(frame)}）不匹配，请重新划分"
                 )
             else:
                 masks = {
@@ -425,13 +459,16 @@ def resolve_masks(
                     "oot_present": bool(masks["oot"].any()),
                 }
                 if not bool(masks["train"].any()):
-                    warnings.append("split.json 的 train 子集为空：改为内部划分")
+                    raise ConfigError("已存划分的训练集为空，请重新划分")
                 else:
                     # ★ oot 全空**不报错**（旧 3 段配置本就没有 OOT 信息），
                     #   只补一条说明告警；train/val/test 照常使用。
                     if not masks["oot"].any():
                         warnings.append("未划分 OOT，时间外评估不可用")
                     return masks, info, warnings
+
+    if (layout.subdir("split") / "split.json").exists():
+        raise ConfigError("已存样本划分缺少有效规格，请重新执行 dataset_split")
 
     # ---------- 内部 80/20 分层划分 ----------
     masks, internal_warnings = _internal_split(frame.index, y_codes, seed=seed)

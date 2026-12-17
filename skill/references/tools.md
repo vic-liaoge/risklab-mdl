@@ -450,6 +450,8 @@ run_id / 算法 / val KS / val AUC / PSI / 状态 / 是否已确认。
 `artifacts` 写 `reports/run_compare.csv`。注意：**主指标 KS 取自 val 优先**，
 不要拿 train KS 当比较依据（宽表上 train KS 常接近 1）。
 
+历史评价：`model_evaluate` 返回 `data.evaluation_id`，完整指标保存到 `runs/<run_id>/evaluation_history/<evaluation_id>.json`，首次写前保留 `initial_metrics.json`。`metrics.json` 与 `evaluation/` 仍是最新兼容视图。训练时记录数据及成员摘要，新评估若与原输入不符会被阻断；没有历史摘要的旧 run 重算明确标记为未验证。
+
 <!-- tool: model_confirm -->
 ### model_confirm —— 确认闸门（环节 9 收尾）
 
@@ -465,14 +467,14 @@ run_id / 算法 / val KS / val AUC / PSI / 状态 / 是否已确认。
 
 `thresholds` 缺省即 **KS ≥ 0.25 且 PSI ≤ 0.10**；两者可单独覆盖（`ks_min∈[0,1]`，`psi_max≥0`）。
 
-**结果解读**：`data.ks`/`data.ks_source`（`val` 优先，val 被跳过时回落 `train`）、`data.psi`、
+**结果解读**：`thresholds.ks_source` 可选 `val`（默认）、`test`、`oot`。指定子集缺失、无可用评价或方向不合格时不得回退到训练集。`final/confirm.json` 中 KS/AUC/Gini/LIFT 和分母均来自同一选定子集；PSI 单独标注为跨期稳定性指标。通过阈值不代表独立复核或批准上线。`data.ks`/`data.ks_source`、`data.psi`、
 `data.ks_gap`/`data.psi_gap`（负值=超标富余，正负号含义见 [metrics.md](metrics.md) §8）、
 `data.checks[]`/`data.failed_checks[]`（人话）、`data.confirmed`、`data.confirmed_at`、
 `data.final_model`/`data.confirm_path`、`data.metrics`。
 通过 ⇒ `final/model.pkl` + `final/confirm.json` + `manifest.confirmed_run` + run 状态 `confirmed`。
 失败：`error.code=threshold_not_met`，`data` 里带 `ks/ks_gap/psi/psi_gap/failed_checks`
 ——把差距值原样转述，并给用户三条路：①回去降复杂度/加筛选重训 ②换算法 ③**显式**调阈值（要写清风险）。
-PSI 未计算时只校验 KS，`warnings` 会明说「不代表跨期稳定」。
+PSI 未计算时跳过 PSI，仍检查 KS 和二分类坏类方向；`warnings` 会明说「不代表跨期稳定」。
 
 <!-- tool: model_document -->
 ### model_document —— 模型文档（环节 9 交付物，V3）
@@ -505,7 +507,7 @@ PSI 未计算时只校验 KS，`warnings` 会明说「不代表跨期稳定」�
 
 **结果解读**：`data.score_path`（`runs/<run_id>/score/打分明细_<时间码>.csv`），列含
 `predict_proba` + `fico_score`（多分类另有逐类概率列）。喂原始数据时按模型包 `encode_meta`
-复现训练期编码；缺列/训练期未见取值**当场报错**，绝不静默补 0。
+复现已保存的编码；缺列/训练期未见取值**当场报错**，绝不静默补 0。目前只为已在训练集拟合并逐行核对的纯文本内存 WOE + LR 记录回放证明；该路径须提交未编码文本列。对其他已知训练依赖预处理、但无完整回放证明的包，返回 `raw_score_unverified`，不写评分文件。
 
 <!-- tool: model_scorecard -->
 ### model_scorecard —— 标准评分卡（环节 9 交付物，V3）

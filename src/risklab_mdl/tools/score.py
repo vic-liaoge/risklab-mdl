@@ -428,6 +428,27 @@ def model_score(
             )
 
         package = load_run_package(layout, rid)
+        preprocess = package.preprocess_spec or {}
+        source = str(preprocess.get("source") or "")
+        replay = preprocess.get("raw_replay") or {}
+        meta = getattr(package, "encode_meta", None) or {}
+        proven = (
+            isinstance(replay, Mapping)
+            and replay.get("schema") == "risklab-mdl.raw-woe-replay/1"
+            and bool(replay.get("verified_rows"))
+            and replay.get("sample_scope") == "train"
+            and meta.get("strategy") == "woe"
+            and bool(meta.get("applied"))
+            and all(name in (meta.get("woe_tables") or {}) for name in meta["applied"])
+            and package.algorithm == "lr"
+            and preprocess.get("processed_path") is None
+        )
+        if (preprocess.get("processed_path") or "config.preprocess" in source) and not proven:
+            return result_error(
+                "raw_score_unverified",
+                "训练使用了预处理，但模型包未证明能从原始输入完整复现训练变换，已阻止打分。",
+                "请先校验原始样本的训练/推理变换一致性，再使用支持完整回放的新交付包。",
+            )
         read = read_csv_auto(resolved_path)
         frame = read.frame
         warnings: List[str] = list(read.warnings)
@@ -438,7 +459,14 @@ def model_score(
                 "检查 CSV 是否有数据行",
             )
 
-        meta = getattr(package, "encode_meta", None) or {}
+        if proven:
+            for name in meta["applied"]:
+                if name in frame and not frame[name].dropna().map(lambda value: isinstance(value, str)).all():
+                    return result_error(
+                        "raw_input_schema_mismatch",
+                        f"列 {name!r} 需要未编码的文本类别，拒绝把数值当作类别或 WOE 加工值。",
+                        "请提供与训练同口径的原始 CSV。",
+                    )
         if meta:
             # 复现训练期编码（策略/取值清单/WOE 表全部来自模型包落盘规格）
             frame = apply_encode_meta(frame, meta)

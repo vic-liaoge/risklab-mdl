@@ -20,6 +20,7 @@ from .. import __version__
 from ..artifacts.layout import resolve_project
 from ..artifacts.manifest import now_iso, read_manifest, stage_done, update_manifest
 from ..charts import ChartRenderer, build_report_html, sanitize_filename
+from ..core.errors import ConfigError, DataError
 from ..data.loader import normalize_target, read_csv_auto, to_jsonable, write_csv_frame
 from ..features.analysis import BINNING_METHODS, analyze_features
 from ..platform.fs import atomic_write_json
@@ -154,38 +155,65 @@ def feature_analyze(
             question, context = target_question(frame_head, inferred["target_candidates"], reason=reason)
             return result_needs_input(question, context)
 
+        fit_scope = str(cfg.get("fit_scope") or "").strip().lower()
+        split_path = layout.subdir("split") / "split.json"
+        split_doc = _read_split_doc(layout) if fit_scope in ("", "train") else None
+        if fit_scope in ("", "train") and split_doc is None and (
+            split_path.exists() or fit_scope == "train"
+        ):
+            return result_error(
+                "split_unavailable", "无法读取用于拟合的样本划分",
+                "请重新执行 dataset_split；仅探索时可显式设置 fit_scope='all'",
+            )
+
+        split_spec = None
         usecols: Optional[List[str]] = None
-        if features is not None:
+        if split_doc is not None:
+            from ..core.split import SplitSpec, split_frame
+            from ..core.expr import compile_expression
+
+            try:
+                split_spec = SplitSpec.from_config(split_doc["spec"])
+                if features is not None:
+                    needed = {target["column"], *features}
+                    needed.update(c for c in (split_spec.time_column, split_spec.stratify_by) if c)
+                    for expr in (split_spec.expression or {}).values():
+                        needed.update(compile_expression(str(expr)).columns)
+                    usecols = sorted(needed)
+                    missing_split_columns = set(usecols) - set(all_columns)
+                    if missing_split_columns:
+                        raise ValueError(f"缺少划分字段：{sorted(missing_split_columns)}")
+            except (KeyError, ValueError, ConfigError) as exc:
+                return result_error("split_invalid", str(exc), "请重新执行 dataset_split")
+        elif features is not None:
             usecols = sorted({target["column"], *features})
         read = read_csv_auto(csv, usecols=usecols)
         frame = read.frame
         warnings: List[str] = list(read.warnings)
 
-        # ---------- V3：IV/分箱的拟合行集（默认 train，防特征层穿越） ----------
-        fit_scope = str(cfg.get("fit_scope") or "").strip().lower()
-        split_doc = _read_split_doc(layout)
         if fit_scope in ("", "train"):
-            if split_doc is not None:
+            if split_spec is not None:
                 try:
-                    from ..core.split import SplitSpec, split_frame
-
                     split_result = split_frame(
-                        frame, SplitSpec.from_config(split_doc.get("spec") or {}),
+                        frame, split_spec,
                         target=target["column"],
                     )
+                    if split_doc.get("fingerprint") and split_result.fingerprint != split_doc["fingerprint"]:
+                        raise ValueError("划分成员与原记录不同")
                     train_mask = split_result.mask("train")
+                    if not train_mask.any():
+                        raise ValueError("训练子集为空")
                     frame = frame.loc[train_mask.reindex(frame.index).fillna(False).astype(bool)]
                     fit_scope = "train（split/split.json）"
                     warnings.append(
                         f"IV/分箱只在 train 子集（{int(train_mask.sum())} 行）上拟合："
                         f"val/test 的分布信息不进 IV 读数（防特征层数据穿越）"
                     )
-                except Exception as exc:  # noqa: BLE001 - 复算失败不阻断，退回全量并明示
-                    warnings.append(
-                        f"split/split.json 无法复算（{type(exc).__name__}: {exc}）："
-                        f"本次 IV 在全量数据上拟合"
+                except (ConfigError, DataError, ValueError) as exc:
+                    return result_error(
+                        "split_invalid", f"不能复算训练划分：{exc}",
+                        "请重新执行 dataset_split；仅探索时可显式设置 fit_scope='all'",
                     )
-                    fit_scope = "全量（split 复算失败）"
             else:
                 fit_scope = "全量（未划分）"
                 warnings.append(

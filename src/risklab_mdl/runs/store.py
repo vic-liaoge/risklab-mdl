@@ -210,6 +210,7 @@ def write_run(
         "algorithm": algorithm,
         "task": task,
         "status": status,
+        "stage": "experiment",
         "metrics": summary,
         "paths": {
             "config": layout.rel(files.config_path),

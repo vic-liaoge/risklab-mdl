@@ -143,6 +143,8 @@ def _train_mask_from_split(layout, frame: pd.DataFrame, target_column: str):
             f"split/split.json 无法复算（{type(exc).__name__}: {exc}）：初筛退回全量数据口径"
         )
         return None, {"source": "未划分（全量）"}, warnings
+    if doc.get("fingerprint") and result.fingerprint != doc["fingerprint"]:
+        return None, {"source": "划分成员无法复算"}, warnings
     mask = result.train_mask.reindex(frame.index).fillna(False).astype(bool)
     if not bool(mask.any()):
         warnings.append("split/split.json 的 train 子集为空：初筛退回全量数据口径")
@@ -440,6 +442,12 @@ def feature_prescreen(
         train_mask, scope, scope_warnings = _train_mask_from_split(
             layout, frame, target["column"]
         )
+        if train_mask is None and (
+            (layout.subdir("split") / "split.json").exists() or cfg.get("fit_scope") == "train"
+        ):
+            return result_error(
+                "split_invalid", "没有可用的训练划分，已阻止初筛", "请先重新执行 dataset_split"
+            )
         scope.setdefault("rows_total", int(frame.shape[0]))
         warnings.extend(scope_warnings)
         if train_mask is None:

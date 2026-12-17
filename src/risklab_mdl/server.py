@@ -521,7 +521,7 @@ def register_tools(mcp: Any) -> Any:
             "逐客户打分明细（V3 交付物）：仅对 stage ∈ {candidate, confirmed} 的 run 可用"
             "（E5 注册表），其余返回 needs_user_input。对外部数据 CSV 出 "
             "predict_proba + fico_score（多分类另有逐类概率列），落 "
-            "runs/<run_id>/score/打分明细_<时间码>.csv。缺列/训练期未见取值当场报错。"
+            "runs/<run_id>/score/打分明细_<时间码>.csv。缺列/训练期未见取值或无法验证原始输入回放时阻止出分。"
         ),
     )
     def model_score(

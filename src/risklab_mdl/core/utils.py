@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from typing import Any, Optional, Sequence
 
@@ -81,7 +81,10 @@ def label_matches_key(value: Any, key: str) -> bool:
         return False
     if not re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?", key):
         return False
-    return Decimal(str(value)) == Decimal(key)
+    try:
+        return Decimal(str(value)) == Decimal(key)
+    except InvalidOperation:
+        return False
 
 
 def same_label(left: Any, right: Any) -> bool:

@@ -1374,7 +1374,7 @@ def model_evaluate(
 def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """确认闸门阈值：``ks_min`` / ``psi_max``（数值）+ ``ks_source``（子集名或 None）。
 
-    ``ks_source`` 可选：``"val"``（默认）/ ``"oot"``（按 OOT 子集的 KS 确认）。
+    ``ks_source`` 可选 val（默认）、test、oot；从不回退到训练集。
     """
     thresholds = dict(DEFAULT_THRESHOLDS)
     for key in thresholds:
@@ -1388,17 +1388,17 @@ def _confirmation_thresholds(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]
     ks_source_raw = raw.get("ks_source") if raw else None
     if ks_source_raw is not None:
         ks_source = str(ks_source_raw).strip().lower()
-        if ks_source not in SUBSET_NAMES:
+        if ks_source not in ("val", "test", "oot"):
             raise ConfigError(
                 f"thresholds.ks_source 只允许 "
-                f"{list(SUBSET_NAMES)}（默认 val），收到 {ks_source_raw!r}"
+                f"val / test / oot（默认 val），收到 {ks_source_raw!r}"
             )
         thresholds["ks_source"] = ks_source
     else:
         thresholds["ks_source"] = "val"
-    if thresholds["ks_min"] < 0 or thresholds["ks_min"] > 1:
+    if not np.isfinite(thresholds["ks_min"]) or not 0 <= thresholds["ks_min"] <= 1:
         raise ConfigError(f"thresholds.ks_min 必须落在 [0, 1]，当前 {thresholds['ks_min']}")
-    if thresholds["psi_max"] < 0:
+    if not np.isfinite(thresholds["psi_max"]) or thresholds["psi_max"] < 0:
         raise ConfigError(f"thresholds.psi_max 不能为负，当前 {thresholds['psi_max']}")
     return thresholds
 
@@ -1447,34 +1447,23 @@ def model_confirm(
                 "PSI 结果是闸门的一部分，不能跳过"
             )
 
-        val = (metrics_doc or {}).get("val") or {}
-        train = (metrics_doc or {}).get("train") or {}
-        oot = (metrics_doc or {}).get("oot") or {}
-        ks_source = th.get("ks_source") or "val"
-        ks = None
-        if ks_source == "oot":
-            # 按 OOT 确认：oot 为空 / skipped（无划分 OOT）⇒ 无法确认，不回落到 val
-            oot_status = oot.get("status")
-            if oot.get("n"):
-                ks = oot.get("ks")
-                if ks is None and oot_status == "skipped":
-                    return result_needs_input(
-                        "确认闸门需要 KS：oot 子集存在但指标 skipped（"
-                        f"{oot.get('reason')}）—— 无法按 OOT 确认",
-                        "检查划分是否产出可用的 OOT 子集（坏/好两类齐备），"
-                        "或改用 thresholds.ks_source='val'（默认）",
-                    )
-            else:
-                return result_needs_input(
-                    "未划分 OOT，无法按 OOT 确认",
-                    "检查划分是否产出 OOT 子集，或改用 thresholds.ks_source='val'（默认）",
-                )
-        else:
-            ks = val.get("ks")
-            ks_source = "val"
-            if ks is None:
-                ks = train.get("ks")
-                ks_source = "train" if ks is not None else None
+        ks_source = th["ks_source"]
+        measured = (metrics_doc or {}).get(ks_source) or {}
+        ks = measured.get("ks")
+        if not measured.get("n") or measured.get("status") == "skipped":
+            return result_needs_input(
+                {
+                    "id": "confirmation_holdout_required",
+                    "text": f"{ks_source} 子集没有可用评价，不能确认。不会回退到训练集。",
+                    "options": [],
+                },
+                {
+                    "ks_source": ks_source,
+                    "next_action": "dataset_split",
+                    "hint": "请使用包含好、坏两类的样本补齐所选子集，重新评价后再确认。",
+                },
+            )
+        auc = measured.get("auc")
         psi = None
         if isinstance(metrics_doc.get("psi"), Mapping) and metrics_doc["psi"].get("enabled"):
             psi = metrics_doc["psi"].get("max_psi")
@@ -1488,7 +1477,11 @@ def model_confirm(
             "thresholds": th,
             "ks": ks,
             "ks_source": ks_source,
+            "auc": auc,
+            "evaluation_basis": "development_validation" if ks_source == "val" else "holdout",
+            "independent_validation_verified": False,
             "psi": psi,
+            "psi_scope": "model_period_stability" if psi is not None else None,
             "ks_gap": None if ks is None else round(float(ks_min) - float(ks), 6),
             "psi_gap": None if psi is None else round(float(psi) - float(psi_max), 6),
             "sample_sizes": (metrics_doc or {}).get("sample_sizes"),
@@ -1499,7 +1492,7 @@ def model_confirm(
             ),
             "task": (metrics_doc or {}).get("task"),
         }
-        if ks is None:
+        if ks is None or not np.isfinite(ks):
             failed.append("ks")
             checks.append(
                 f"KS 无法计算（{ks_source} 子集只有一类标签或指标 skipped）："
@@ -1512,6 +1505,11 @@ def model_confirm(
             )
         else:
             checks.append(f"KS {float(ks):.4f} ≥ 阈值 {ks_min:.4f}（{ks_source}）")
+
+        if (metrics_doc or {}).get("task") == "binary":
+            if auc is None or not np.isfinite(auc) or float(auc) < 0.5:
+                failed.append("direction")
+                checks.append(f"{ks_source} AUC 缺失或低于 0.5，坏类方向未通过确认")
 
         if psi is None:
             warnings.append(
@@ -1528,16 +1526,12 @@ def model_confirm(
         else:
             checks.append(f"PSI {float(psi):.4f} ≤ 阈值 {psi_max:.4f}")
 
-        n_val = int(val.get("n") or 0)
-        if n_val and n_val < 100:
-            warnings.append(
-                f"val 样本量只有 {n_val} 行：确认结论的可靠性有限（阈值判断的统计波动大）"
-            )
-        if ks_source == "oot":
-            warnings.append(
-                "确认按 OOT 子集的 KS 校验（thresholds.ks_source='oot'）："
-                "OOT 是训练/调参完全未见过的样本，确认口径最严格"
-            )
+        n_selected = int(measured["n"])
+        if n_selected < 100:
+            warnings.append(f"{ks_source} 样本量只有 {n_selected} 行：阈值判断的统计波动较大")
+        warnings.append(
+            "本次仅核对选定子集的数值阈值，不证明其从未参与选择，也不代表独立复核或上线批准。"
+        )
 
         data["checks"] = checks
         data["failed_checks"] = failed
@@ -1571,14 +1565,17 @@ def model_confirm(
             "algorithm": data["algorithm"],
             "task": data["task"],
             "thresholds": th,
+            "evaluation_basis": data["evaluation_basis"],
+            "independent_validation_verified": False,
             "metrics": {
                 "ks": ks,
                 "ks_source": ks_source,
                 "psi": psi,
+                "psi_scope": data["psi_scope"],
                 **{
-                    key: val.get(key)
+                    key: measured.get(key)
                     for key in ("auc", "gini", "lift", "n", "bad", "good")
-                    if key in val
+                    if key in measured
                 },
             },
             "checks": checks,

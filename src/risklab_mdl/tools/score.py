@@ -428,6 +428,14 @@ def model_score(
             )
 
         package = load_run_package(layout, rid)
+        preprocess = package.preprocess_spec or {}
+        source = str(preprocess.get("source") or "")
+        if preprocess.get("processed_path") or "config.preprocess" in source:
+            return result_error(
+                "raw_score_unverified",
+                "训练使用了预处理，但模型包未证明能从原始输入完整复现训练变换，已阻止打分。",
+                "请先校验原始样本的训练/推理变换一致性，再使用支持完整回放的新交付包。",
+            )
         read = read_csv_auto(resolved_path)
         frame = read.frame
         warnings: List[str] = list(read.warnings)

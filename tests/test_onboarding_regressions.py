@@ -1,4 +1,5 @@
 """Regression examples for beginner CSV modeling (synthetic input only)."""
+import json
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,10 @@ import pytest
 from risklab_mdl.artifacts.layout import resolve_project
 from risklab_mdl.artifacts.manifest import read_manifest
 from risklab_mdl.data.profile import compute_profile
+from risklab_mdl.core.utils import label_matches_key
+from risklab_mdl.core.package import load_package, save_package
+from risklab_mdl.tools.model import model_train, model_confirm
+from risklab_mdl.tools.score import model_score
 from risklab_mdl.models.data import load_model_frame
 from risklab_mdl.models.labels import encode_labels
 from risklab_mdl.tools.feature import feature_analyze
@@ -93,3 +98,54 @@ def test_inline_woe_train_features_unchanged_by_holdout_target(tmp_path):
     data.to_csv(csv, index=False)
     second = load_model_frame(layout, manifest, cfg).frame.loc[:99, "category"]
     pd.testing.assert_series_equal(first, second)
+
+
+def test_large_numeric_exponent_is_not_a_matching_label():
+    assert not label_matches_key(1.0, "1e99999999999999999999999999999")
+
+
+def test_confirm_uses_exact_subset_and_never_train_fallback(tmp_path):
+    csv, _, root = make_split(tmp_path)
+    trained = model_train(root, {"algorithm": "lr", "features": ["x"], "target": TARGET})
+    assert trained["status"] == "ok", trained
+    rid = trained["data"]["run_id"]
+    root = Path(root)
+    run = root / "runs" / rid
+    metrics_path = run / "metrics.json"
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    metrics["psi"] = {"enabled": False, "reason": "test fixture"}
+    metrics["train"].update(ks=0.95, auc=0.95)
+    metrics["val"] = {"n": 0, "status": "skipped", "ks": None}
+    metrics["test"] = {"n": 200, "bad": 50, "good": 150, "ks": 0.8, "auc": 0.2}
+
+    def save_metrics():
+        metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+
+    never_written = root / "final" / "confirm.json"
+    save_metrics()
+    default = model_confirm(str(root), rid, {"ks_min": 0.0})
+    assert default["status"] == "needs_user_input", default
+    assert default["data"]["question"]["id"] == "confirmation_holdout_required"
+    assert not never_written.exists()
+    wrong_direction = model_confirm(str(root), rid, {"ks_min": 0.0, "ks_source": "test"})
+    assert wrong_direction["error"]["code"] == "threshold_not_met", wrong_direction
+    assert "direction" in wrong_direction["data"]["failed_checks"]
+    assert not never_written.exists()
+
+    metrics["test"].update(auc=0.9, gini=0.8)
+    save_metrics()
+    passed = model_confirm(str(root), rid, {"ks_min": 0.0, "ks_source": "test"})
+    assert passed["status"] == "ok", passed
+    confirm = json.loads(never_written.read_text(encoding="utf-8"))
+    assert confirm["metrics"]["ks_source"] == "test"
+    assert confirm["metrics"]["auc"] == 0.9
+    assert confirm["metrics"]["n"] == 200
+    assert not confirm["independent_validation_verified"]
+
+    model_path = run / "model.pkl"
+    package = load_package(model_path)
+    package.preprocess_spec = {"processed_path": "preprocess/processed.parquet"}
+    save_package(package, model_path)
+    result = model_score(str(root), rid, str(csv))
+    assert result["error"]["code"] == "raw_score_unverified", result
+    assert not (run / "score").exists()

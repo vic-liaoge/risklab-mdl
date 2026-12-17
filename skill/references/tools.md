@@ -507,7 +507,7 @@ PSI 未计算时跳过 PSI，仍检查 KS 和二分类坏类方向；`warnings` 
 
 **结果解读**：`data.score_path`（`runs/<run_id>/score/打分明细_<时间码>.csv`），列含
 `predict_proba` + `fico_score`（多分类另有逐类概率列）。喂原始数据时按模型包 `encode_meta`
-复现已保存的编码；缺列/训练期未见取值**当场报错**，绝不静默补 0。对已知训练依赖预处理产物或内存预处理、但尚无完整回放证明的包，返回 `raw_score_unverified`，不写评分文件。
+复现已保存的编码；缺列/训练期未见取值**当场报错**，绝不静默补 0。目前只为已在训练集拟合并逐行核对的纯文本内存 WOE + LR 记录回放证明；该路径须提交未编码文本列。对其他已知训练依赖预处理、但无完整回放证明的包，返回 `raw_score_unverified`，不写评分文件。
 
 <!-- tool: model_scorecard -->
 ### model_scorecard —— 标准评分卡（环节 9 交付物，V3）

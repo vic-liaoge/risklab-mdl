@@ -198,6 +198,8 @@ def feature_analyze(
                         frame, split_spec,
                         target=target["column"],
                     )
+                    if split_doc.get("fingerprint") and split_result.fingerprint != split_doc["fingerprint"]:
+                        raise ValueError("划分成员与原记录不同")
                     train_mask = split_result.mask("train")
                     if not train_mask.any():
                         raise ValueError("训练子集为空")

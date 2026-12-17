@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import queue
 import subprocess
@@ -55,6 +56,9 @@ class StdioClient:
         self._pending: Dict[Any, Dict[str, Any]] = {}
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+        self._stderr_lines = deque(maxlen=120)
+        self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stderr_reader.start()
         self.stderr_text = ""
 
     # ---------- 内部 ----------
@@ -95,11 +99,15 @@ class StdioClient:
     def notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
-    def _drain_stderr(self) -> str:
-        if self.process.poll() is None or self.stderr_text:
-            return self.stderr_text
+    def _read_stderr(self) -> None:
         assert self.process.stderr is not None
-        self.stderr_text = self.process.stderr.read()
+        for line in self.process.stderr:
+            self._stderr_lines.append(line)
+
+    def _drain_stderr(self) -> str:
+        if self.process.poll() is not None:
+            self._stderr_reader.join(timeout=2)
+        self.stderr_text = "".join(list(self._stderr_lines))
         return self.stderr_text
 
     def close(self) -> str:
@@ -251,6 +259,68 @@ class StdioSmokeTests(unittest.TestCase):
             load = call(9, "dataset_load", {"csv_path": str(csv)})
             self.assertEqual(load["status"], "ok", load)
             self.assertTrue(any("审计日志未写入" in w for w in load["warnings"]), load)
+
+
+    def test_beginner_csv_baseline_over_mcp_keeps_holdout_separate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="risklab-beginner-") as work:
+            csv = Path(work) / "synthetic_loan.csv"
+            data = "x,y,month\n"
+            for i in range(180):
+                y = i % 2
+                x = 8 * y + i % 7
+                data += f"{x},{y},2026-{i // 60 + 1:02d}\n"
+            csv.write_text(data, encoding="utf-8")
+
+            def call(request_id, name, args):
+                response = self.client.request(request_id, "tools/call", {"name": name, "arguments": args})
+                result = response.get("result") or {}
+                self.assertFalse(result.get("isError"), response)
+                return extract_payload(result)
+
+            loaded = call(10, "dataset_load", {"csv_path": str(csv)})
+            self.assertEqual(loaded["status"], "ok", loaded)
+            root = loaded["data"]["project_dir"]
+            target = {"column": "y", "task": "binary", "labels": {"0": "good", "1": "bad"}}
+            profile = call(11, "dataset_profile", {"project_dir": root, "config": {"target": target}})
+            self.assertEqual(profile["status"], "ok", profile)
+            self.assertEqual(profile["data"]["target_distribution"]["bad_count"], 90)
+            split = call(12, "dataset_split", {"project_dir": root, "config": {"mode": "field", "field": {
+                "expr_train": "month == '2026-01'", "expr_val": "month == '2026-02'",
+                "expr_test": "month == '2026-03'",
+            }}})
+            self.assertEqual(split["status"], "ok", split)
+            analyzed = call(13, "feature_analyze", {"project_dir": root, "config": {
+                "features": ["x"], "fit_scope": "train",
+            }})
+            self.assertEqual(analyzed["status"], "ok", analyzed)
+            trained = call(14, "model_train", {"project_dir": root, "config": {
+                "algorithm": "lr", "features": ["x"], "holdout_policy": "defer",
+            }})
+            self.assertEqual(trained["status"], "ok", trained)
+            rid = trained["data"]["run_id"]
+            run_metrics = Path(root) / "runs" / rid / "metrics.json"
+            trial_metrics = json.loads(run_metrics.read_text(encoding="utf-8"))
+            self.assertIsNotNone(trial_metrics["val"]["auc"])
+            self.assertIsNone((trial_metrics.get("test") or {}).get("auc"))
+            self.assertIsNone((trial_metrics.get("oot") or {}).get("auc"))
+            thresholds = {"ks_min": 0.2, "psi_max": 10.0, "ks_source": "test"}
+            hold = call(15, "model_confirm", {"project_dir": root, "run_id": rid, "thresholds": thresholds})
+            self.assertEqual(hold["data"]["question"]["id"], "holdout_evaluation_required", hold)
+            self.assertFalse((Path(root) / "final" / "confirm.json").exists())
+            result = call(16, "model_evaluate", {"project_dir": root, "run_id": rid})
+            self.assertEqual(result["status"], "ok", result)
+            revised = json.loads(run_metrics.read_text(encoding="utf-8"))
+            self.assertEqual(revised["test"]["n"], 60)
+            self.assertEqual(revised["test"]["auc"], 1.0)
+            final = call(17, "model_confirm", {"project_dir": root, "run_id": rid, "thresholds": thresholds})
+            self.assertEqual(final["status"], "ok", final)
+            ticket = json.loads((Path(root) / "final" / "confirm.json").read_text(encoding="utf-8"))
+            self.assertEqual(ticket["metrics"]["ks_source"], "test")
+            self.assertEqual(ticket["evaluation_id"], result["data"]["evaluation_id"])
+            self.assertFalse(ticket["independent_validation_verified"])
+            report = call(18, "report_build", {"project_dir": root})
+            self.assertEqual(report["status"], "ok", report)
+            self.assertTrue((Path(root) / "reports" / "过程报告.md").is_file())
 
 
 class SdkAdapterTests(unittest.TestCase):

@@ -1,12 +1,12 @@
 ---
 name: risklab-mdl
-description: 信用风险建模全流程编排（二分类 / 多分类）。当用户给出一个 CSV 数据文件路径并要求做信用风险建模、违约/好坏标签建模、坏账预测、特征分析（IV/WOE/分箱）、特征筛选、样本划分、模型训练与调参、KS/AUC/LIFT/PSI 评估或模型确认与报告时使用。本 skill 驱动 risklab-mdl MCP 服务端的 20 个计算工具，产物落在 CSV 同目录的 mdl-<csv名>/ 下。
+description: 信用风险建模全流程编排（二分类 / 多分类）。当用户给出一个 CSV 数据文件路径并要求做信用风险建模、违约/好坏标签建模、坏账预测、特征分析（IV/WOE/分箱）、特征筛选、样本划分、模型训练与调参、KS/AUC/LIFT/PSI 评估或模型确认与报告时使用。本 skill 驱动 risklab-mdl MCP 服务端的 23 个计算工具，产物落在 CSV 同目录的 mdl-<csv名>/ 下。
 ---
 
 # risklab-mdl —— 信用风险建模 skill（编排层）
 
 本 skill 是三层架构里的 **L1 编排层**：它只负责**问什么、调哪个工具、怎么展示、失败怎么办**。
-所有计算在 L2 的 MCP 服务端（`risklab-mdl`，20 个工具）里完成，呈现与追问在 L3 的 agent 侧。
+所有计算在 L2 的 MCP 服务端（`risklab-mdl`，23 个工具）里完成，呈现与追问在 L3 的 agent 侧。
 服务端**不维护会话状态**：每次调用都必须把路径与本步参数显式传全。
 
 ---
@@ -153,6 +153,7 @@ description: 信用风险建模全流程编排（二分类 / 多分类）。当�
 > `feature_analyze` 和 `feature_prescreen` 只在 **train** 上拟合；`feature_refine` 可用 **train + val**。
 > 正式流程给 `feature_analyze` 传 `fit_scope="train"`；若缺少可用划分，修复划分后再继续。
 > 用户明确需要全量探索时才使用 `fit_scope="all"`，并标明结果不能证明独立验证表现。
+> 新人路径执行 `model_train` / `model_tune` 时传 `holdout_policy="defer"`；先用开发集选定候选，再调用 `model_evaluate` 查看留出指标，确认选择 `test` 或 `oot`。
 
 ---
 
@@ -544,7 +545,7 @@ train/val/test 三行指标表（KS / AUC / Gini / LIFT / 样本数 / 坏样本�
 
 | 文件 | 内容 |
 |---|---|
-| [references/tools.md](references/tools.md) | 20 个工具的「何时调用 / 入参示例 / 结果解读」（唯一真源，覆盖测试来源） |
+| [references/tools.md](references/tools.md) | 23 个工具的「何时调用 / 入参示例 / 结果解读」（唯一真源，覆盖测试来源） |
 | [references/workflow.md](references/workflow.md) | 9 环节逐项话术与输入示例（目标字段、标签映射、阈值、切点、表达式、调参空间、确认阈值） |
 | [references/models.md](references/models.md) | dt/lr/gbdt/xgb/lgb 场景、默认参数、默认调参空间、二分类/多分类注意点、选型建议 |
 | [references/metrics.md](references/metrics.md) | KS/AUC/Gini/LIFT/PSI 口径摘要、多分类 OVR+macro、确认阈值与差距读法 |

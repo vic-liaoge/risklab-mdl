@@ -11,13 +11,16 @@ from risklab_mdl.artifacts.layout import resolve_project
 from risklab_mdl.artifacts.manifest import read_manifest
 from risklab_mdl.data.profile import compute_profile
 from risklab_mdl.core.utils import label_matches_key
-from risklab_mdl.core.package import load_package, save_package
-from risklab_mdl.tools.model import model_train, model_confirm, model_evaluate
+from risklab_mdl.core.package import load_package, predict_proba_matrix, save_package
+from risklab_mdl.tools import model as model_tools
+from risklab_mdl.tools.model import model_train, model_confirm, model_evaluate, model_tune
 from risklab_mdl.tools.score import model_score
 from risklab_mdl.models.data import load_model_frame
 from risklab_mdl.models.labels import encode_labels
 from risklab_mdl.tools.feature import feature_analyze
 from risklab_mdl.tools.split import dataset_split
+from risklab_mdl.tools.selection import feature_prescreen
+from risklab_mdl.preprocess.apply import preprocess_apply
 from risklab_mdl.tools.dataset import dataset_load, project_init
 
 TARGET = {"column": "y", "task": "binary", "labels": {"1": "bad", "0": "good"}}
@@ -47,7 +50,7 @@ def test_explicit_numeric_zero_and_distinct_text_codes():
     assert codes.iloc[:2].tolist() == [1.0, 0.0]
 
 
-def make_split(tmp_path):
+def make_split(tmp_path, *, exercise_woe_edges=False):
     csv = tmp_path / "loan.csv"
     x = np.arange(400)
     data = pd.DataFrame({
@@ -55,6 +58,9 @@ def make_split(tmp_path):
         "category": np.where(x % 3 == 0, "alpha", "beta"),
         "month": np.repeat(["2026-01", "2026-02", "2026-03", "2026-04"], 100),
     })
+    if exercise_woe_edges:
+        data.loc[[0, 50, 110], "category"] = None
+        data.loc[[150, 399], "category"] = "unseen_in_train"
     data.to_csv(csv, index=False)
     init = project_init(str(csv))
     assert init["status"] == "ok", init
@@ -210,3 +216,69 @@ def test_evaluation_replays_inline_training_preprocess(tmp_path):
     assert result["data"]["sample_sizes"]["train"] == 100
     evaluation = Path(root) / "runs" / rid / "evaluation_history" / f"{result['data']['evaluation_id']}.json"
     assert json.loads(evaluation.read_text(encoding="utf-8"))["input_identity_verified"]
+
+
+def test_corrupt_existing_split_blocks_prescreen_preprocessing_and_training(tmp_path):
+    _csv, _data, root = make_split(tmp_path)
+    cfg = {"target": TARGET, "features": ["x"], "fit_scope": "train"}
+    analyzed = feature_analyze(root, cfg)
+    assert analyzed["status"] == "ok", analyzed
+    (Path(root) / "split" / "split.json").write_text("invalid json", encoding="utf-8")
+
+    prescreen = feature_prescreen(root, cfg)
+    processed = preprocess_apply(root, {"encode": {"category": "woe"}})
+    trained = model_train(root, {"algorithm": "lr", "features": ["x"], "target": TARGET})
+    for payload in (prescreen, processed, trained):
+        assert payload["status"] == "error", payload
+    assert not (Path(root) / "preprocess" / "encode.json").exists()
+    assert not list((Path(root) / "runs").glob("*/model.pkl"))
+
+
+def test_tuning_trials_do_not_predict_holdout_rows(tmp_path, monkeypatch):
+    _csv, _data, root = make_split(tmp_path)
+    calls = []
+    original = model_tools._measure_subsets
+
+    def observed(prepared, package, *, include_holdouts=True):
+        measured, warnings = original(prepared, package, include_holdouts=include_holdouts)
+        calls.append((include_holdouts, set(measured)))
+        return measured, warnings
+
+    monkeypatch.setattr(model_tools, "_measure_subsets", observed)
+    tuned = model_tune(root, {
+        "algorithm": "lr", "features": ["x"], "target": TARGET, "trials": 2,
+        "holdout_policy": "defer",
+    }, "execute")
+    assert tuned["status"] == "ok", tuned
+    assert len(calls) == 3
+    assert all(not include and names == {"train", "val"} for include, names in calls)
+
+
+def test_lr_woe_raw_scoring_replays_all_400_rows_after_reload(tmp_path):
+    csv, data, root = make_split(tmp_path, exercise_woe_edges=True)
+    cfg = {
+        "algorithm": "lr", "features": ["x", "category"], "target": TARGET,
+        "preprocess": {"encode": {"category": "woe"}},
+    }
+    trained = model_train(root, cfg)
+    assert trained["status"] == "ok", trained
+    rid = trained["data"]["run_id"]
+    assert model_evaluate(root, rid)["status"] == "ok"
+    package = load_package(Path(root) / "runs" / rid / "model.pkl")
+    assert package.preprocess_spec["raw_replay"]["verified_rows"] == 100
+    assert package.preprocess_spec["raw_replay"]["sample_scope"] == "train"
+    assert "unseen_in_train" not in package.encode_meta["woe_tables"]["category"]["mapping"]
+
+    fitted = load_model_frame(resolve_project(root), read_manifest(root), cfg).frame
+    expected, _classes = predict_proba_matrix(fitted, package)
+    raw_score = model_score(root, rid, str(csv))
+    assert raw_score["status"] == "ok", raw_score
+    scored = pd.read_csv(Path(root) / raw_score["data"]["score_csv"])
+    assert len(scored) == 400
+    np.testing.assert_allclose(
+        scored["predict_proba"], expected[:, package.bad_index()], rtol=1e-7, atol=1e-9,
+    )
+    numeric = tmp_path / "already-encoded.csv"
+    data.assign(category=0.1).to_csv(numeric, index=False)
+    rejected = model_score(root, rid, str(numeric))
+    assert rejected["error"]["code"] == "raw_input_schema_mismatch", rejected

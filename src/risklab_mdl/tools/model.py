@@ -36,6 +36,7 @@ from .. import __version__
 from ..artifacts.layout import resolve_project
 from ..artifacts.manifest import ManifestError, now_iso, read_manifest, update_manifest
 from ..core.errors import ConfigError, DataError, ModelError
+from ..core.encode import apply_encode_meta
 from ..core.package import ModelPackage, predict_proba_matrix
 from ..core.tuning import (
     ObjectiveWeights,
@@ -257,6 +258,12 @@ def _prepare(
     layout = resolve_project(project_dir)
     manifest = read_manifest(layout.project_dir)
     target = _target_of(manifest, cfg)
+    if cfg.get("holdout_policy", "legacy") not in ("legacy", "defer"):
+        raise ConfigError("config.holdout_policy 只允许 legacy 或 defer")
+    if cfg.get("holdout_policy") == "defer" and not (
+        layout.subdir("split") / "split.json"
+    ).is_file():
+        raise ConfigError("保留评估集前必须先执行 dataset_split")
     source = _csv_path(layout, manifest)
     if source is not None and (manifest.get("project") or {}).get("source_sha256"):
         check_source_identity(manifest["project"], source)
@@ -457,10 +464,49 @@ def _matrix_for(package: ModelPackage, X: pd.DataFrame) -> Tuple[np.ndarray, Lis
     return predict_proba_matrix(X, package)
 
 
+def _prove_raw_woe_replay(prepared: _Prepared, package: ModelPackage) -> Optional[str]:
+    """Verify a narrow, self-contained raw CSV replay against fitted LR inputs."""
+    raw = prepared.model_frame.raw_replay_sample
+    meta = prepared.model_frame.raw_replay_meta
+    if prepared.algorithm != "lr" or raw is None or raw.empty or not meta:
+        return None
+    applied = [name for name in package.features if name in meta["applied"]]
+    if not applied:
+        return None
+    replay_meta = {
+        **meta, "applied": applied,
+        "woe_tables": {name: meta["woe_tables"][name] for name in applied},
+    }
+    fitted = prepared.frame.loc[raw.index, package.features]
+    try:
+        replay = apply_encode_meta(raw[package.features], replay_meta)
+        pd.testing.assert_frame_equal(replay[package.features], fitted, check_dtype=False)
+        left, left_classes = _matrix_for(package, fitted)
+        right, right_classes = _matrix_for(package, replay)
+        if left_classes != right_classes or not np.allclose(left, right, rtol=1e-7, atol=1e-9):
+            return "原始 WOE 回放与训练概率不一致，已保留原始打分限制。"
+    except (AssertionError, KeyError, ConfigError, DataError, ModelError) as exc:
+        return f"无法验证原始 WOE 回放（{type(exc).__name__}），已保留原始打分限制。"
+    package.encode_meta = replay_meta
+    package.preprocess_spec = {
+        **package.preprocess_spec,
+        "raw_replay": {
+            "schema": "risklab-mdl.raw-woe-replay/1",
+            "verified_rows": len(raw),
+            "sample_scope": "train",
+            "rtol": 1e-7,
+            "atol": 1e-9,
+        },
+    }
+    return "纯文本 WOE 的原始输入回放已与训练期特征及逐行概率核对。"
+
+
 def _fit_and_measure(
     prepared: _Prepared,
     *,
     params: Optional[Mapping[str, Any]] = None,
+    measure_holdouts: bool = True,
+    prove_raw_replay: bool = True,
     extra_warnings: Optional[Sequence[str]] = None,
 ) -> Tuple[FitOutcome, Dict[str, Any], List[str]]:
     """训练 + 产出 train/val/test 指标（训练与调参共用）。"""
@@ -490,9 +536,15 @@ def _fit_and_measure(
         },
         label_spec_digest=_label_digest(prepared.encoding),
     )
-    metrics, metric_warnings = _measure_subsets(prepared, outcome.package)
+    if prove_raw_replay:
+        note = _prove_raw_woe_replay(prepared, outcome.package)
+        if note:
+            warnings.append(note)
+    metrics, metric_warnings = _measure_subsets(prepared, outcome.package, include_holdouts=measure_holdouts)
     warnings.extend(outcome.warnings)
     warnings.extend(metric_warnings)
+    if not measure_holdouts:
+        warnings.append("本次拟合不计算 test/OOT 指标，选定模型后运行 model_evaluate。")
     outcome.package.metrics = run_metrics_summary(metrics)
     return outcome, metrics, warnings
 
@@ -507,11 +559,11 @@ def _label_digest(encoding: LabelEncoding) -> str:
 
 
 def _measure_subsets(
-    prepared: _Prepared, package: ModelPackage
+    prepared: _Prepared, package: ModelPackage, *, include_holdouts: bool = True
 ) -> Tuple[Dict[str, Any], List[str]]:
     """训练期子集指标（train/val/test/oot）+ 模型学反告警汇总。"""
     subsets: Dict[str, Tuple[Any, Any]] = {}
-    for name in SUBSET_NAMES:
+    for name in SUBSET_NAMES if include_holdouts else ("train", "val"):
         mask = prepared.masks.get(name)
         if mask is None:
             subsets[name] = (None, None)
@@ -572,7 +624,8 @@ def _metrics_document(
         "warnings": list(warnings or []),
     }
     for name in SUBSET_NAMES:
-        doc[name] = metrics.get(name, {"status": "skipped", "reason": "子集为空"})
+        reason = "留出指标延后至 model_evaluate" if name in ("test", "oot") else "子集为空"
+        doc[name] = metrics.get(name, {"status": "skipped", "reason": reason})
     if prepared.task == "multiclass":
         doc["multi"] = {
             name: {
@@ -642,7 +695,8 @@ def model_train(
 
         try:
             outcome, metrics, warnings = _fit_and_measure(
-                prepared, params=cfg.get("params")
+                prepared, params=cfg.get("params"),
+                measure_holdouts=cfg.get("holdout_policy") != "defer",
             )
         except ModelError as exc:
             return _model_error_payload(exc)
@@ -666,6 +720,7 @@ def model_train(
             "sample_sizes": prepared.counts(),
             "input_config": to_jsonable(cfg),
             "input_identity": _input_identity(prepared),
+            "holdout_policy": cfg.get("holdout_policy", "legacy"),
         }
         run = write_run(
             prepared.layout,
@@ -793,7 +848,7 @@ def model_tune(
                 "config_invalid",
                 f"tune_on={tune_on!r} 不被允许：本工具只支持 'val'。"
                 f"用 train 调参与用 OOT 调参同属「让被优化对象参与选择」——"
-                f"val 是唯一「用完早停后仍未被选择过」的样本",
+                "val 用于早停与参数选择，因此不应视为独立评估。",
                 "把 config.tune_on 设为 'val'（默认值）",
             )
 
@@ -855,7 +910,7 @@ def model_tune(
         )
 
         def _trial_fn(params: Dict[str, Any], trial_index: int):
-            outcome, metrics, _warn = _fit_and_measure(prepared, params=params)
+            outcome, metrics, _warn = _fit_and_measure(prepared, params=params, measure_holdouts=False, prove_raw_replay=False)
             val = metrics.get("val") or {}
             train = metrics.get("train") or {}
             cv_auc = val.get("auc")
@@ -889,7 +944,8 @@ def model_tune(
             )
 
         outcome, metrics, fit_warnings = _fit_and_measure(
-            prepared, params=result.best_params
+            prepared, params=result.best_params,
+            measure_holdouts=cfg.get("holdout_policy") != "defer",
         )
         warnings = fit_warnings + tune_warnings
 
@@ -912,6 +968,7 @@ def model_tune(
             "sample_sizes": prepared.counts(),
             "input_config": to_jsonable(cfg),
             "input_identity": _input_identity(prepared),
+            "holdout_policy": cfg.get("holdout_policy", "legacy"),
             "tuning": {
                 "mode": "execute",
                 "tune_on": "val",
@@ -1495,6 +1552,24 @@ def model_confirm(
         warnings: List[str] = []
         artifacts: List[str] = []
 
+        ks_source = th["ks_source"]
+        if (run.get("config") or {}).get("holdout_policy") == "defer" and ks_source == "val":
+            return result_needs_input(
+                {
+                    "id": "independent_subset_required",
+                    "text": "开发验证集用于选模，不能作为留出评估依据。请选择 test 或 oot。",
+                    "options": [{"value": "test", "label": "测试集"}, {"value": "oot", "label": "时间外留出集"}],
+                },
+                {"ks_source": ks_source, "next_action": "model_evaluate"},
+            )
+        if (run.get("config") or {}).get("holdout_policy") == "defer" and not (
+            isinstance(metrics_doc, Mapping) and metrics_doc.get("evaluation_id")
+        ):
+            return result_needs_input(
+                {"id": "holdout_evaluation_required", "text": "请先评价选定模型，再确认留出集指标。", "options": []},
+                {"ks_source": ks_source, "run_id": rid, "next_action": "model_evaluate"},
+            )
+
         psi_block = (metrics_doc or {}).get("psi") if isinstance(metrics_doc, Mapping) else None
         need_eval = (
             not isinstance(metrics_doc, Mapping)
@@ -1524,7 +1599,6 @@ def model_confirm(
                         "请恢复原数据和划分，或为当前数据训练新 run。",
                     )
 
-        ks_source = th["ks_source"]
         measured = (metrics_doc or {}).get(ks_source) or {}
         ks = measured.get("ks")
         if not measured.get("n") or measured.get("status") == "skipped":
